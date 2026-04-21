@@ -1,0 +1,22 @@
+diff --git lib/sbi/sbi_domain.c lib/sbi/sbi_domain.c
+index 8318af1..fcf4d60 100644
+--- a/lib/sbi/sbi_domain.c
++++ b/lib/sbi/sbi_domain.c
+@@ -587,10 +587,16 @@ int sbi_domain_init(struct sbi_scratch *scratch, u32 cold_hartid)
+ {
+ 	u32 i;
+ 	const struct sbi_platform *plat = sbi_platform_ptr(scratch);
++	unsigned long fw_size = scratch->fw_size;
++
++#ifdef KEYSTONE_SMM_SIZE
++	if (fw_size < KEYSTONE_SMM_SIZE)
++		fw_size = KEYSTONE_SMM_SIZE;
++#endif
+ 
+ 	/* Root domain firmware memory region */
+-	sbi_domain_memregion_init(scratch->fw_start, scratch->fw_size, 0,
++	sbi_domain_memregion_init(scratch->fw_start, fw_size, 0,
+ 				  &root_fw_region);
+ 	domain_memregion_initfw(&root_memregs[root_memregs_count++]);
+ 
+ 	/* Root domain allow everything memory region */

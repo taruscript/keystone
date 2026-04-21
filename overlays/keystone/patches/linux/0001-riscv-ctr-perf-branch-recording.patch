@@ -1,0 +1,1074 @@
+--- a/drivers/perf/riscv_pmu.c
++++ b/drivers/perf/riscv_pmu.c
+@@ -190,6 +190,8 @@
+ 	struct riscv_pmu *rvpmu = to_riscv_pmu(event->pmu);
+ 
+ 	if (!(hwc->state & PERF_HES_STOPPED)) {
++		if (has_branch_stack(event))
++			riscv_pmu_ctr_disable(event);
+ 		if (rvpmu->ctr_stop) {
+ 			rvpmu->ctr_stop(event, 0);
+ 			hwc->state |= PERF_HES_STOPPED;
+@@ -251,6 +253,8 @@
+ 	riscv_pmu_event_set_period(event);
+ 	init_val = local64_read(&hwc->prev_count) & max_period;
+ 	rvpmu->ctr_start(event, init_val);
++	if (has_branch_stack(event))
++		riscv_pmu_ctr_enable(event);
+ 	perf_event_update_userpage(event);
+ }
+ 
+@@ -269,6 +273,8 @@
+ 	cpuc->events[idx] = event;
+ 	cpuc->n_events++;
+ 	hwc->state = PERF_HES_UPTODATE | PERF_HES_STOPPED;
++	if (has_branch_stack(event))
++		riscv_pmu_ctr_add(event);
+ 	if (flags & PERF_EF_START)
+ 		riscv_pmu_start(event, PERF_EF_RELOAD);
+ 
+@@ -285,6 +291,8 @@
+ 	struct hw_perf_event *hwc = &event->hw;
+ 
+ 	riscv_pmu_stop(event, PERF_EF_UPDATE);
++	if (has_branch_stack(event))
++		riscv_pmu_ctr_del(event);
+ 	cpuc->events[hwc->idx] = NULL;
+ 	/* The firmware need to reset the counter mapping */
+ 	if (rvpmu->ctr_stop)
+@@ -309,9 +317,11 @@
+ 	u64 event_config = 0;
+ 	uint64_t cmask;
+ 
+-	/* driver does not support branch stack sampling */
+-	if (has_branch_stack(event))
+-		return -EOPNOTSUPP;
++	if (has_branch_stack(event)) {
++		if (!riscv_pmu_ctr_supported(rvpmu) ||
++		    !riscv_pmu_ctr_valid(event))
++			return -EOPNOTSUPP;
++	}
+ 
+ 	hwc->flags = 0;
+ 	mapped_event = rvpmu->event_map(event, &event_config);
+@@ -416,6 +426,7 @@
+ 		.start		= riscv_pmu_start,
+ 		.stop		= riscv_pmu_stop,
+ 		.read		= riscv_pmu_read,
++		.sched_task	= riscv_pmu_ctr_sched_task,
+ 	};
+ 
+ 	return pmu;
+--- a/drivers/perf/riscv_pmu_sbi.c
++++ b/drivers/perf/riscv_pmu_sbi.c
+@@ -1034,6 +1034,10 @@
+ 		riscv_pmu_event_update(event);
+ 		hw_evt->state |= PERF_HES_UPTODATE;
+ 		perf_sample_data_init(&data, 0, hw_evt->last_period);
++		if (has_branch_stack(event)) {
++			riscv_pmu_ctr_consume(cpu_hw_evt, event);
++			data.br_stack = &cpu_hw_evt->branches->branch_stack;
++		}
+ 		if (riscv_pmu_event_set_period(event)) {
+ 			/*
+ 			 * Unlike other ISAs, RISC-V don't have to disable interrupts
+@@ -1081,6 +1085,8 @@
+ 	if (sbi_pmu_snapshot_available())
+ 		return pmu_sbi_snapshot_setup(pmu, cpu);
+ 
++	riscv_pmu_ctr_starting_cpu();
++
+ 	return 0;
+ }
+ 
+@@ -1096,6 +1102,8 @@
+ 	if (sbi_pmu_snapshot_available())
+ 		return pmu_sbi_snapshot_disable();
+ 
++	riscv_pmu_ctr_dying_cpu();
++
+ 	return 0;
+ }
+ 
+@@ -1419,6 +1427,10 @@
+ 	if (ret)
+ 		goto out_unregister;
+ 
++	ret = riscv_pmu_ctr_init(pmu);
++	if (ret)
++		pr_warn("CTR initialization failed: %d\n", ret);
++
+ 	/* Asynchronously check which standard events are available */
+ 	schedule_work(&check_std_events_work);
+ 
+--- a/include/linux/perf/riscv_pmu.h
++++ b/include/linux/perf/riscv_pmu.h
+@@ -28,6 +28,13 @@
+ 
+ #define RISCV_PMU_CONFIG1_GUEST_EVENTS 0x1
+ 
++#define MAX_BRANCH_RECORDS 256
++
++struct branch_records {
++	struct perf_branch_stack branch_stack;
++	struct perf_branch_entry branch_entries[MAX_BRANCH_RECORDS];
++};
++
+ struct cpu_hw_events {
+ 	/* currently enabled events */
+ 	int			n_events;
+@@ -47,6 +54,12 @@
+ 	bool snapshot_set_done;
+ 	/* A shadow copy of the counter values to avoid clobbering during multiple SBI calls */
+ 	u64 snapshot_cval_shcopy[RISCV_MAX_COUNTERS];
++
++	/* Saved branch records. */
++	struct branch_records *branches;
++
++	/* Active events requesting branch records */
++	int ctr_users;
+ };
+ 
+ struct riscv_pmu {
+@@ -60,6 +73,8 @@
+ 	int		(*ctr_get_idx)(struct perf_event *event);
+ 	int		(*ctr_get_width)(int idx);
+ 	void		(*ctr_clear_idx)(struct perf_event *event);
++	void		(*ctr_add)(struct perf_event *event, int flags);
++	void		(*ctr_del)(struct perf_event *event, int flags);
+ 	void		(*ctr_start)(struct perf_event *event, u64 init_val);
+ 	void		(*ctr_stop)(struct perf_event *event, unsigned long flag);
+ 	int		(*event_map)(struct perf_event *event, u64 *config);
+@@ -67,10 +82,13 @@
+ 	void		(*event_mapped)(struct perf_event *event, struct mm_struct *mm);
+ 	void		(*event_unmapped)(struct perf_event *event, struct mm_struct *mm);
+ 	uint8_t		(*csr_index)(struct perf_event *event);
++	void		(*sched_task)(struct perf_event_pmu_context *ctx, bool sched_in);
+ 
+ 	struct cpu_hw_events	__percpu *hw_events;
+ 	struct hlist_node	node;
+ 	struct notifier_block   riscv_pm_nb;
++
++	unsigned int ctr_depth;
+ };
+ 
+ #define to_riscv_pmu(p) (container_of(p, struct riscv_pmu, pmu))
+@@ -91,6 +109,43 @@
+ int riscv_pmu_get_hpm_info(u32 *hw_ctr_width, u32 *num_hw_ctr);
+ #endif
+ 
++static inline bool riscv_pmu_ctr_supported(struct riscv_pmu *pmu)
++{
++	return !!pmu->ctr_depth;
++}
++
+ #endif /* CONFIG_RISCV_PMU */
+ 
++#ifdef CONFIG_RISCV_CTR
++
++bool riscv_pmu_ctr_valid(struct perf_event *event);
++void riscv_pmu_ctr_consume(struct cpu_hw_events *cpuc, struct perf_event *event);
++void riscv_pmu_ctr_sched_task(struct perf_event_pmu_context *pmu_ctx, struct task_struct *task, bool sched_in);
++void riscv_pmu_ctr_add(struct perf_event *event);
++void riscv_pmu_ctr_del(struct perf_event *event);
++void riscv_pmu_ctr_enable(struct perf_event *event);
++void riscv_pmu_ctr_disable(struct perf_event *event);
++void riscv_pmu_ctr_dying_cpu(void);
++void riscv_pmu_ctr_starting_cpu(void);
++int riscv_pmu_ctr_init(struct riscv_pmu *riscv_pmu);
++void riscv_pmu_ctr_finish(struct riscv_pmu *riscv_pmu);
++
++#else
++
++static inline bool riscv_pmu_ctr_valid(struct perf_event *event) { return false; }
++static inline void riscv_pmu_ctr_consume(struct cpu_hw_events *cpuc,
++				      struct perf_event *event) { }
++static inline void riscv_pmu_ctr_sched_task(struct perf_event_pmu_context *,
++					    struct task_struct *, bool sched_in) { }
++static inline void riscv_pmu_ctr_add(struct perf_event *event) { }
++static inline void riscv_pmu_ctr_del(struct perf_event *event) { }
++static inline void riscv_pmu_ctr_enable(struct perf_event *event) { }
++static inline void riscv_pmu_ctr_disable(struct perf_event *event) { }
++static inline void riscv_pmu_ctr_dying_cpu(void) { }
++static inline void riscv_pmu_ctr_starting_cpu(void) { }
++static inline int riscv_pmu_ctr_init(struct riscv_pmu *riscv_pmu) { return 0; }
++static inline void riscv_pmu_ctr_finish(struct riscv_pmu *riscv_pmu) { }
++
++#endif /* CONFIG_RISCV_CTR */
++
+ #endif /* _RISCV_PMU_H */
+--- a/arch/riscv/include/asm/hwcap.h
++++ b/arch/riscv/include/asm/hwcap.h
+@@ -100,6 +100,10 @@
+ #define RISCV_ISA_EXT_ZICCRSE		91
+ #define RISCV_ISA_EXT_SVADE		92
+ #define RISCV_ISA_EXT_SVADU		93
++#define RISCV_ISA_EXT_SMCTR		94
++#define RISCV_ISA_EXT_SSCTR		95
++#define RISCV_ISA_EXT_SMCSRIND		96
++#define RISCV_ISA_EXT_SSCSRIND		97
+ 
+ #define RISCV_ISA_EXT_XLINUXENVCFG	127
+ 
+@@ -109,9 +113,13 @@
+ #ifdef CONFIG_RISCV_M_MODE
+ #define RISCV_ISA_EXT_SxAIA		RISCV_ISA_EXT_SMAIA
+ #define RISCV_ISA_EXT_SUPM		RISCV_ISA_EXT_SMNPM
++#define RISCV_ISA_EXT_SxCTR		RISCV_ISA_EXT_SMCTR
++#define RISCV_ISA_EXT_SxCSRIND		RISCV_ISA_EXT_SMCSRIND
+ #else
+ #define RISCV_ISA_EXT_SxAIA		RISCV_ISA_EXT_SSAIA
+ #define RISCV_ISA_EXT_SUPM		RISCV_ISA_EXT_SSNPM
++#define RISCV_ISA_EXT_SxCTR		RISCV_ISA_EXT_SSCTR
++#define RISCV_ISA_EXT_SxCSRIND		RISCV_ISA_EXT_SSCSRIND
+ #endif
+ 
+ #endif /* _ASM_RISCV_HWCAP_H */
+--- a/arch/riscv/include/asm/csr.h
++++ b/arch/riscv/include/asm/csr.h
+@@ -305,6 +305,85 @@
+ 
+ #define CSR_SCOUNTOVF		0xda0
+ 
++/* M-mode Control Transfer Records CSRs */
++#define CSR_MCTRCTL		0x34e
++
++/* S-mode Control Transfer Records CSRs */
++#define CSR_SCTRCTL		0x14e
++#define CSR_SCTRSTATUS		0x14f
++#define CSR_SCTRDEPTH		0x15f
++
++/* VS-mode Control Transfer Records CSRs */
++#define CSR_VSCTRCTL		0x24e
++
++/* xctrtl CSR bits. */
++#define CTRCTL_U_ENABLE		_AC(0x1, UL)
++#define CTRCTL_S_ENABLE		_AC(0x2, UL)
++#define CTRCTL_M_ENABLE		_AC(0x4, UL)
++#define CTRCTL_RASEMU		_AC(0x80, UL)
++#define CTRCTL_STE		_AC(0x100, UL)
++#define CTRCTL_MTE		_AC(0x200, UL)
++#define CTRCTL_BPFRZ		_AC(0x800, UL)
++#define CTRCTL_LCOFIFRZ		_AC(0x1000, UL)
++#define CTRCTL_EXCINH		_AC(0x200000000, UL)
++#define CTRCTL_INTRINH		_AC(0x400000000, UL)
++#define CTRCTL_TRETINH		_AC(0x800000000, UL)
++#define CTRCTL_NTBREN		_AC(0x1000000000, UL)
++#define CTRCTL_TKBRINH		_AC(0x2000000000, UL)
++#define CTRCTL_INDCALL_INH	_AC(0x10000000000, UL)
++#define CTRCTL_DIRCALL_INH	_AC(0x20000000000, UL)
++#define CTRCTL_INDJUMP_INH	_AC(0x40000000000, UL)
++#define CTRCTL_DIRJUMP_INH	_AC(0x80000000000, UL)
++#define CTRCTL_CORSWAP_INH	_AC(0x100000000000, UL)
++#define CTRCTL_RET_INH		_AC(0x200000000000, UL)
++#define CTRCTL_INDOJUMP_INH	_AC(0x400000000000, UL)
++#define CTRCTL_DIROJUMP_INH	_AC(0x800000000000, UL)
++
++/* sctrstatus CSR bits. */
++#define SCTRSTATUS_WRPTR_MASK	0xFF
++#define SCTRSTATUS_FROZEN	_AC(0x80000000, UL)
++
++#ifdef CONFIG_RISCV_M_MODE
++#define CTRCTL_KERNEL_ENABLE	CTRCTL_M_ENABLE
++#else
++#define CTRCTL_KERNEL_ENABLE	CTRCTL_S_ENABLE
++#endif
++
++/* sctrdepth CSR bits. */
++#define SCTRDEPTH_MASK		0x7
++
++#define SCTRDEPTH_MIN		0x0 /* 16 Entries. */
++#define SCTRDEPTH_MAX		0x4 /* 256 Entries. */
++
++/* ctrsource, ctrtarget and ctrdata CSR bits. */
++#define CTRSOURCE_VALID		0x1ULL
++#define CTRTARGET_MISP		0x1ULL
++
++#define CTRDATA_TYPE_MASK	0xF
++#define CTRDATA_CCV		0x8000
++#define CTRDATA_CCM_MASK	0xFFF0000
++#define CTRDATA_CCE_MASK	0xF0000000
++
++#define CTRDATA_TYPE_NONE			0
++#define CTRDATA_TYPE_EXCEPTION			1
++#define CTRDATA_TYPE_INTERRUPT			2
++#define CTRDATA_TYPE_TRAP_RET			3
++#define CTRDATA_TYPE_NONTAKEN_BRANCH		4
++#define CTRDATA_TYPE_TAKEN_BRANCH		5
++#define CTRDATA_TYPE_RESERVED_6			6
++#define CTRDATA_TYPE_RESERVED_7			7
++#define CTRDATA_TYPE_INDIRECT_CALL		8
++#define CTRDATA_TYPE_DIRECT_CALL		9
++#define CTRDATA_TYPE_INDIRECT_JUMP		10
++#define CTRDATA_TYPE_DIRECT_JUMP		11
++#define CTRDATA_TYPE_CO_ROUTINE_SWAP		12
++#define CTRDATA_TYPE_RETURN			13
++#define CTRDATA_TYPE_OTHER_INDIRECT_JUMP	14
++#define CTRDATA_TYPE_OTHER_DIRECT_JUMP		15
++
++#define CTR_ENTRIES_FIRST	0x200
++#define CTR_ENTRIES_LAST	0x2ff
++
+ #define CSR_SSTATUS		0x100
+ #define CSR_SIE			0x104
+ #define CSR_STVEC		0x105
+@@ -333,6 +412,11 @@
+ /* Supervisor-Level Window to Indirectly Accessed Registers (AIA) */
+ #define CSR_SISELECT		0x150
+ #define CSR_SIREG		0x151
++#define CSR_SIREG2		0x152
++#define CSR_SIREG3		0x153
++#define CSR_SIREG4		0x155
++#define CSR_SIREG5		0x156
++#define CSR_SIREG6		0x157
+ 
+ /* Supervisor-Level Interrupts (AIA) */
+ #define CSR_STOPEI		0x15c
+@@ -471,6 +555,8 @@
+ # define CSR_TOPEI	CSR_MTOPEI
+ # define CSR_TOPI	CSR_MTOPI
+ 
++# define CSR_CTRCTL     CSR_MCTRCTL
++
+ # define SR_IE		SR_MIE
+ # define SR_PIE		SR_MPIE
+ # define SR_PP		SR_MPP
+@@ -496,6 +582,8 @@
+ # define CSR_TOPEI	CSR_STOPEI
+ # define CSR_TOPI	CSR_STOPI
+ 
++# define CSR_CTRCTL     CSR_SCTRCTL
++
+ # define SR_IE		SR_SIE
+ # define SR_PIE		SR_SPIE
+ # define SR_PP		SR_SPP
+--- a/arch/riscv/kernel/cpufeature.c
++++ b/arch/riscv/kernel/cpufeature.c
+@@ -424,11 +424,15 @@
+ 	__RISCV_ISA_EXT_BUNDLE(zvksg, riscv_zvksg_bundled_exts),
+ 	__RISCV_ISA_EXT_DATA(zvkt, RISCV_ISA_EXT_ZVKT),
+ 	__RISCV_ISA_EXT_DATA(smaia, RISCV_ISA_EXT_SMAIA),
++	__RISCV_ISA_EXT_DATA(smctr, RISCV_ISA_EXT_SMCTR),
++	__RISCV_ISA_EXT_DATA(smcsrind, RISCV_ISA_EXT_SMCSRIND),
+ 	__RISCV_ISA_EXT_DATA(smmpm, RISCV_ISA_EXT_SMMPM),
+ 	__RISCV_ISA_EXT_SUPERSET(smnpm, RISCV_ISA_EXT_SMNPM, riscv_xlinuxenvcfg_exts),
+ 	__RISCV_ISA_EXT_DATA(smstateen, RISCV_ISA_EXT_SMSTATEEN),
+ 	__RISCV_ISA_EXT_DATA(ssaia, RISCV_ISA_EXT_SSAIA),
+ 	__RISCV_ISA_EXT_DATA(sscofpmf, RISCV_ISA_EXT_SSCOFPMF),
++	__RISCV_ISA_EXT_DATA(ssctr, RISCV_ISA_EXT_SSCTR),
++	__RISCV_ISA_EXT_DATA(sscsrind, RISCV_ISA_EXT_SSCSRIND),
+ 	__RISCV_ISA_EXT_SUPERSET(ssnpm, RISCV_ISA_EXT_SSNPM, riscv_xlinuxenvcfg_exts),
+ 	__RISCV_ISA_EXT_DATA(sstc, RISCV_ISA_EXT_SSTC),
+ 	__RISCV_ISA_EXT_DATA(svade, RISCV_ISA_EXT_SVADE),
+--- a/drivers/perf/Kconfig
++++ b/drivers/perf/Kconfig
+@@ -129,6 +129,17 @@
+ 
+ 	  If you don't know what to do here, say "Y".
+ 
++config RISCV_CTR
++       bool "Enable support for Control Transfer Records (CTR)"
++       depends on PERF_EVENTS && RISCV_PMU
++       default y
++       help
++         Enable support for Control Transfer Records (CTR) which
++         allows recording branches, Jumps, Calls, returns etc taken in an
++         execution path. This also supports privilege based filtering. It
++         captures additional relevant information such as cycle count,
++         branch misprediction etc.
++
+ config ARM_PMU_ACPI
+ 	depends on ARM_PMU && ACPI
+ 	def_bool y
+--- a/drivers/perf/Makefile
++++ b/drivers/perf/Makefile
+@@ -20,6 +20,7 @@
+ obj-$(CONFIG_RISCV_PMU_LEGACY) += riscv_pmu_legacy.o
+ obj-$(CONFIG_RISCV_PMU_SBI) += riscv_pmu_sbi.o
+ obj-$(CONFIG_STARFIVE_STARLINK_PMU) += starfive_starlink_pmu.o
++obj-$(CONFIG_RISCV_CTR) += riscv_ctr.o
+ obj-$(CONFIG_THUNDERX2_PMU) += thunderx2_pmu.o
+ obj-$(CONFIG_XGENE_PMU) += xgene_pmu.o
+ obj-$(CONFIG_ARM_SPE_PMU) += arm_spe_pmu.o
+--- a/drivers/perf/riscv_ctr.c
++++ b/drivers/perf/riscv_ctr.c
+@@ -0,0 +1,628 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Control transfer records extension Helpers.
++ *
++ * Copyright (C) 2024 Rivos Inc.
++ *
++ * Author: Rajnesh Kanwal <rkanwal@rivosinc.com>
++ */
++
++#define pr_fmt(fmt) "CTR: " fmt
++
++#include <linux/bitfield.h>
++#include <linux/printk.h>
++#include <linux/types.h>
++#include <linux/perf_event.h>
++#include <linux/perf/riscv_pmu.h>
++#include <linux/cpufeature.h>
++#include <asm/hwcap.h>
++#include <asm/csr_ind.h>
++#include <asm/csr.h>
++
++#define CTR_BRANCH_FILTERS_INH  (CTRCTL_EXCINH       | \
++				 CTRCTL_INTRINH      | \
++				 CTRCTL_TRETINH      | \
++				 CTRCTL_TKBRINH      | \
++				 CTRCTL_INDCALL_INH  | \
++				 CTRCTL_DIRCALL_INH  | \
++				 CTRCTL_INDJUMP_INH  | \
++				 CTRCTL_DIRJUMP_INH  | \
++				 CTRCTL_CORSWAP_INH  | \
++				 CTRCTL_RET_INH      | \
++				 CTRCTL_INDOJUMP_INH | \
++				 CTRCTL_DIROJUMP_INH)
++
++#define CTR_BRANCH_ENABLE_BITS (CTRCTL_KERNEL_ENABLE | CTRCTL_U_ENABLE)
++
++/* Branch filters not-supported by CTR extension. */
++#define CTR_EXCLUDE_BRANCH_FILTERS (PERF_SAMPLE_BRANCH_ABORT_TX	        | \
++				    PERF_SAMPLE_BRANCH_IN_TX		| \
++				    PERF_SAMPLE_BRANCH_PRIV_SAVE        | \
++				    PERF_SAMPLE_BRANCH_NO_TX            | \
++				    PERF_SAMPLE_BRANCH_COUNTERS)
++
++/* Branch filters supported by CTR extension. */
++#define CTR_ALLOWED_BRANCH_FILTERS (PERF_SAMPLE_BRANCH_USER		| \
++				    PERF_SAMPLE_BRANCH_KERNEL		| \
++				    PERF_SAMPLE_BRANCH_HV		| \
++				    PERF_SAMPLE_BRANCH_ANY		| \
++				    PERF_SAMPLE_BRANCH_ANY_CALL	        | \
++				    PERF_SAMPLE_BRANCH_ANY_RETURN	| \
++				    PERF_SAMPLE_BRANCH_IND_CALL	        | \
++				    PERF_SAMPLE_BRANCH_COND		| \
++				    PERF_SAMPLE_BRANCH_IND_JUMP	        | \
++				    PERF_SAMPLE_BRANCH_HW_INDEX	        | \
++				    PERF_SAMPLE_BRANCH_NO_FLAGS	        | \
++				    PERF_SAMPLE_BRANCH_NO_CYCLES	| \
++				    PERF_SAMPLE_BRANCH_CALL_STACK       | \
++				    PERF_SAMPLE_BRANCH_CALL		| \
++				    PERF_SAMPLE_BRANCH_TYPE_SAVE)
++
++#define CTR_PERF_BRANCH_FILTERS    (CTR_ALLOWED_BRANCH_FILTERS	        | \
++				    CTR_EXCLUDE_BRANCH_FILTERS)
++
++static u64 allowed_filters __read_mostly;
++
++struct ctr_regset {
++	unsigned long src;
++	unsigned long target;
++	unsigned long ctr_data;
++};
++
++enum {
++	CTR_STATE_NONE,
++	CTR_STATE_VALID,
++};
++
++/* Head is the idx of the next available slot. The slot may be already populated
++ * by an old entry which will be lost on new writes.
++ */
++struct riscv_perf_task_context {
++	int callstack_users;
++	int stack_state;
++	unsigned int num_entries;
++	uint32_t ctr_status;
++	uint64_t ctr_control;
++	struct ctr_regset store[MAX_BRANCH_RECORDS];
++};
++
++static inline u64 get_ctr_src_reg(unsigned int ctr_idx)
++{
++	return csr_ind_read(CSR_SIREG, CTR_ENTRIES_FIRST, ctr_idx);
++}
++
++static inline void set_ctr_src_reg(unsigned int ctr_idx, u64 value)
++{
++	return csr_ind_write(CSR_SIREG, CTR_ENTRIES_FIRST, ctr_idx, value);
++}
++
++static inline u64 get_ctr_tgt_reg(unsigned int ctr_idx)
++{
++	return csr_ind_read(CSR_SIREG2, CTR_ENTRIES_FIRST, ctr_idx);
++}
++
++static inline void set_ctr_tgt_reg(unsigned int ctr_idx, u64 value)
++{
++	return csr_ind_write(CSR_SIREG2, CTR_ENTRIES_FIRST, ctr_idx, value);
++}
++
++static inline u64 get_ctr_data_reg(unsigned int ctr_idx)
++{
++	return csr_ind_read(CSR_SIREG3, CTR_ENTRIES_FIRST, ctr_idx);
++}
++
++static inline void set_ctr_data_reg(unsigned int ctr_idx, u64 value)
++{
++	return csr_ind_write(CSR_SIREG3, CTR_ENTRIES_FIRST, ctr_idx, value);
++}
++
++static inline bool ctr_record_valid(u64 ctr_src)
++{
++	return !!FIELD_GET(CTRSOURCE_VALID, ctr_src);
++}
++
++static inline int ctr_get_mispredict(u64 ctr_target)
++{
++	return FIELD_GET(CTRTARGET_MISP, ctr_target);
++}
++
++static inline unsigned int ctr_get_cycles(u64 ctr_data)
++{
++	const unsigned int cce = FIELD_GET(CTRDATA_CCE_MASK, ctr_data);
++	const unsigned int ccm = FIELD_GET(CTRDATA_CCM_MASK, ctr_data);
++
++	if (ctr_data & CTRDATA_CCV)
++		return 0;
++
++	/* Formula to calculate cycles from spec: (2^12 + CCM) << CCE-1 */
++	if (cce > 0)
++		return (4096 + ccm) << (cce - 1);
++
++	return FIELD_GET(CTRDATA_CCM_MASK, ctr_data);
++}
++
++static inline unsigned int ctr_get_type(u64 ctr_data)
++{
++	return FIELD_GET(CTRDATA_TYPE_MASK, ctr_data);
++}
++
++static inline unsigned int ctr_get_depth(u64 ctr_depth)
++{
++	/* Depth table from CTR Spec: 2.4 sctrdepth.
++	 *
++	 * sctrdepth.depth       Depth
++	 * 000			- 16
++	 * 001			- 32
++	 * 010			- 64
++	 * 011			- 128
++	 * 100			- 256
++	 *
++	 * Depth = 16 * 2 ^ (ctrdepth.depth)
++	 * or
++	 * Depth = 16 << ctrdepth.depth.
++	 */
++	return 16 << FIELD_GET(SCTRDEPTH_MASK, ctr_depth);
++}
++
++static inline struct riscv_perf_task_context *task_context(void *ctx)
++{
++	return (struct riscv_perf_task_context *)ctx;
++}
++
++/* Reads CTR entry at idx and stores it in entry struct. */
++static bool get_ctr_regset(struct ctr_regset *entry, unsigned int idx)
++{
++	entry->src = get_ctr_src_reg(idx);
++
++	if (!ctr_record_valid(entry->src))
++		return false;
++
++	entry->src = entry->src;
++	entry->target = get_ctr_tgt_reg(idx);
++	entry->ctr_data = get_ctr_data_reg(idx);
++
++	return true;
++}
++
++static void set_ctr_regset(struct ctr_regset *entry, unsigned int idx)
++{
++	set_ctr_src_reg(idx, entry->src);
++	set_ctr_tgt_reg(idx, entry->target);
++	set_ctr_data_reg(idx, entry->ctr_data);
++}
++
++static u64 branch_type_to_ctr(int branch_type)
++{
++	u64 config = CTR_BRANCH_FILTERS_INH | CTRCTL_LCOFIFRZ;
++
++	if (branch_type & PERF_SAMPLE_BRANCH_USER)
++		config |= CTRCTL_U_ENABLE;
++
++	if (branch_type & PERF_SAMPLE_BRANCH_KERNEL)
++		config |= CTRCTL_KERNEL_ENABLE;
++
++	if (branch_type & PERF_SAMPLE_BRANCH_HV) {
++		if (riscv_isa_extension_available(NULL, h))
++			config |= CTRCTL_KERNEL_ENABLE;
++	}
++
++	if (branch_type & PERF_SAMPLE_BRANCH_ANY) {
++		config &= ~CTR_BRANCH_FILTERS_INH;
++		return config;
++	}
++
++	if (branch_type & PERF_SAMPLE_BRANCH_ANY_CALL) {
++		config &= ~CTRCTL_INDCALL_INH;
++		config &= ~CTRCTL_DIRCALL_INH;
++		config &= ~CTRCTL_EXCINH;
++		config &= ~CTRCTL_INTRINH;
++	}
++
++	if (branch_type & PERF_SAMPLE_BRANCH_ANY_RETURN)
++		config &= ~(CTRCTL_RET_INH | CTRCTL_TRETINH);
++
++	if (branch_type & PERF_SAMPLE_BRANCH_IND_CALL)
++		config &= ~CTRCTL_INDCALL_INH;
++
++	if (branch_type & PERF_SAMPLE_BRANCH_COND)
++		config &= ~CTRCTL_TKBRINH;
++
++	if (branch_type & PERF_SAMPLE_BRANCH_CALL_STACK)
++		config |= CTRCTL_RASEMU;
++
++	if (branch_type & PERF_SAMPLE_BRANCH_IND_JUMP) {
++		config &= ~CTRCTL_INDJUMP_INH;
++		config &= ~CTRCTL_INDOJUMP_INH;
++	}
++
++	if (branch_type & PERF_SAMPLE_BRANCH_CALL)
++		config &= ~CTRCTL_DIRCALL_INH;
++
++	return config;
++}
++
++static const int ctr_perf_map[] = {
++	[CTRDATA_TYPE_NONE]			= PERF_BR_UNKNOWN,
++	[CTRDATA_TYPE_EXCEPTION]		= PERF_BR_SYSCALL,
++	[CTRDATA_TYPE_INTERRUPT]		= PERF_BR_IRQ,
++	[CTRDATA_TYPE_TRAP_RET]			= PERF_BR_ERET,
++	[CTRDATA_TYPE_NONTAKEN_BRANCH]		= PERF_BR_COND,
++	[CTRDATA_TYPE_TAKEN_BRANCH]		= PERF_BR_COND,
++	[CTRDATA_TYPE_RESERVED_6]		= PERF_BR_UNKNOWN,
++	[CTRDATA_TYPE_RESERVED_7]		= PERF_BR_UNKNOWN,
++	[CTRDATA_TYPE_INDIRECT_CALL]		= PERF_BR_IND_CALL,
++	[CTRDATA_TYPE_DIRECT_CALL]		= PERF_BR_CALL,
++	[CTRDATA_TYPE_INDIRECT_JUMP]		= PERF_BR_IND,
++	[CTRDATA_TYPE_DIRECT_JUMP]		= PERF_BR_UNCOND,
++	[CTRDATA_TYPE_CO_ROUTINE_SWAP]		= PERF_BR_UNKNOWN,
++	[CTRDATA_TYPE_RETURN]			= PERF_BR_RET,
++	[CTRDATA_TYPE_OTHER_INDIRECT_JUMP]	= PERF_BR_IND,
++	[CTRDATA_TYPE_OTHER_DIRECT_JUMP]	= PERF_BR_UNCOND,
++};
++
++static void ctr_set_perf_entry_type(struct perf_branch_entry *entry,
++				    u64 ctr_data)
++{
++	int ctr_type = ctr_get_type(ctr_data);
++
++	entry->type = ctr_perf_map[ctr_type];
++	if (entry->type == PERF_BR_UNKNOWN)
++		pr_warn("%d - unknown branch type captured\n", ctr_type);
++}
++
++static void capture_ctr_flags(struct perf_branch_entry *entry,
++			      struct perf_event *event, u64 ctr_data,
++			      u64 ctr_target)
++{
++	if (branch_sample_type(event))
++		ctr_set_perf_entry_type(entry, ctr_data);
++
++	if (!branch_sample_no_cycles(event))
++		entry->cycles = ctr_get_cycles(ctr_data);
++
++	if (!branch_sample_no_flags(event)) {
++		entry->abort = 0;
++		entry->mispred = ctr_get_mispredict(ctr_target);
++		entry->predicted = !entry->mispred;
++	}
++
++	if (branch_sample_priv(event))
++		entry->priv = PERF_BR_PRIV_UNKNOWN;
++}
++
++static void ctr_regset_to_branch_entry(struct cpu_hw_events *cpuc,
++				       struct perf_event *event,
++				       struct ctr_regset *regset,
++				       unsigned int idx)
++{
++	struct perf_branch_entry *entry = &cpuc->branches->branch_entries[idx];
++
++	perf_clear_branch_entry_bitfields(entry);
++	entry->from = regset->src & (~CTRSOURCE_VALID);
++	entry->to = regset->target & (~CTRTARGET_MISP);
++	capture_ctr_flags(entry, event, regset->ctr_data, regset->target);
++}
++
++static void ctr_read_entries(struct cpu_hw_events *cpuc,
++			     struct perf_event *event,
++			     unsigned int depth)
++{
++	struct ctr_regset entry = {};
++	u64 ctr_ctl;
++	int i;
++
++	ctr_ctl = csr_read_clear(CSR_CTRCTL, CTR_BRANCH_ENABLE_BITS);
++
++	for (i = 0; i < depth; i++) {
++		if (!get_ctr_regset(&entry, i))
++			break;
++
++		ctr_regset_to_branch_entry(cpuc, event, &entry, i);
++	}
++
++	csr_set(CSR_CTRCTL, ctr_ctl & CTR_BRANCH_ENABLE_BITS);
++
++	cpuc->branches->branch_stack.nr = i;
++	cpuc->branches->branch_stack.hw_idx = 0;
++}
++
++bool riscv_pmu_ctr_valid(struct perf_event *event)
++{
++	u64 branch_type = event->attr.branch_sample_type;
++
++	if (branch_type & ~allowed_filters) {
++		pr_debug_once("Requested branch filters not supported 0x%llx\n",
++				branch_type & ~allowed_filters);
++		return false;
++	}
++
++	return true;
++}
++
++void riscv_pmu_ctr_consume(struct cpu_hw_events *cpuc, struct perf_event *event)
++{
++	unsigned int depth = to_riscv_pmu(event->pmu)->ctr_depth;
++
++	ctr_read_entries(cpuc, event, depth);
++
++	/* Clear frozen bit. */
++	csr_clear(CSR_SCTRSTATUS, SCTRSTATUS_FROZEN);
++}
++
++static void riscv_pmu_ctr_reset(void)
++{
++	/* FIXME: Replace with sctrclr instruction once support is merged
++	 * into toolchain.
++	 */
++	asm volatile(".4byte 0x10400073\n" ::: "memory");
++	csr_write(CSR_SCTRSTATUS, 0);
++}
++
++static void __riscv_pmu_ctr_restore(void *ctx)
++{
++	struct riscv_perf_task_context *task_ctx = ctx;
++	unsigned int i;
++
++	csr_write(CSR_SCTRSTATUS, task_ctx->ctr_status);
++
++	for (i = 0; i < task_ctx->num_entries; i++)
++		set_ctr_regset(&task_ctx->store[i], i);
++}
++
++static void riscv_pmu_ctr_restore(void *ctx)
++{
++	if (task_context(ctx)->stack_state == CTR_STATE_NONE ||
++	    task_context(ctx)->callstack_users == 0) {
++		return;
++	}
++
++	riscv_pmu_ctr_reset();
++	__riscv_pmu_ctr_restore(ctx);
++
++	task_context(ctx)->stack_state = CTR_STATE_NONE;
++}
++
++static void __riscv_pmu_ctr_save(void *ctx, unsigned int depth)
++{
++	struct riscv_perf_task_context *task_ctx = ctx;
++	struct ctr_regset *dst;
++	unsigned int i;
++
++	for (i = 0; i < depth; i++) {
++		dst = &task_ctx->store[i];
++		if (!get_ctr_regset(dst, i))
++			break;
++	}
++
++	task_ctx->num_entries = i;
++
++	task_ctx->ctr_status = csr_read(CSR_SCTRSTATUS);
++}
++
++static void riscv_pmu_ctr_save(void *ctx, unsigned int depth)
++{
++	if (task_context(ctx)->stack_state == CTR_STATE_VALID)
++		return;
++
++	if (task_context(ctx)->callstack_users == 0) {
++		task_context(ctx)->stack_state = CTR_STATE_NONE;
++		return;
++	}
++
++	__riscv_pmu_ctr_save(ctx, depth);
++
++	task_context(ctx)->stack_state = CTR_STATE_VALID;
++}
++
++/*
++ * On context switch in, we need to make sure no samples from previous tasks
++ * are left in the CTR.
++ *
++ * On ctxswin, sched_in = true, called after the PMU has started
++ * On ctxswout, sched_in = false, called before the PMU is stopped
++ */
++void riscv_pmu_ctr_sched_task(struct perf_event_pmu_context *pmu_ctx,
++			      struct task_struct *task, bool sched_in)
++{
++	struct riscv_pmu *rvpmu = to_riscv_pmu(pmu_ctx->pmu);
++	struct cpu_hw_events *cpuc = this_cpu_ptr(rvpmu->hw_events);
++	void *task_ctx;
++
++	if (!cpuc->ctr_users)
++		return;
++
++	/* Save branch records in task_ctx on sched out */
++	task_ctx = pmu_ctx ? pmu_ctx->task_ctx_data : NULL;
++	if (task_ctx) {
++		if (sched_in)
++			riscv_pmu_ctr_restore(task_ctx);
++		else
++			riscv_pmu_ctr_save(task_ctx, rvpmu->ctr_depth);
++		return;
++	}
++
++	/* Reset branch records on sched in */
++	if (sched_in)
++		riscv_pmu_ctr_reset();
++}
++
++static inline bool branch_user_callstack(unsigned int br_type)
++{
++	return (br_type & PERF_SAMPLE_BRANCH_USER) &&
++		(br_type & PERF_SAMPLE_BRANCH_CALL_STACK);
++}
++
++void riscv_pmu_ctr_add(struct perf_event *event)
++{
++	struct riscv_pmu *rvpmu = to_riscv_pmu(event->pmu);
++	struct cpu_hw_events *cpuc = this_cpu_ptr(rvpmu->hw_events);
++
++	if (branch_user_callstack(event->attr.branch_sample_type) &&
++			event->pmu_ctx->task_ctx_data)
++		task_context(event->pmu_ctx->task_ctx_data)->callstack_users++;
++
++	perf_sched_cb_inc(event->pmu);
++
++	if (!cpuc->ctr_users++)
++		riscv_pmu_ctr_reset();
++}
++
++void riscv_pmu_ctr_del(struct perf_event *event)
++{
++	struct riscv_pmu *rvpmu = to_riscv_pmu(event->pmu);
++	struct cpu_hw_events *cpuc = this_cpu_ptr(rvpmu->hw_events);
++
++	if (branch_user_callstack(event->attr.branch_sample_type) &&
++			event->pmu_ctx->task_ctx_data)
++		task_context(event->pmu_ctx->task_ctx_data)->callstack_users--;
++
++	perf_sched_cb_dec(event->pmu);
++	cpuc->ctr_users--;
++	WARN_ON_ONCE(cpuc->ctr_users < 0);
++}
++
++void riscv_pmu_ctr_enable(struct perf_event *event)
++{
++	u64 branch_type = event->attr.branch_sample_type;
++	u64 ctr;
++
++	ctr = branch_type_to_ctr(branch_type);
++	csr_write(CSR_CTRCTL, ctr);
++}
++
++void riscv_pmu_ctr_disable(struct perf_event *event)
++{
++	/* Clear CTRCTL to disable the recording. */
++	csr_write(CSR_CTRCTL, 0);
++}
++
++/*
++ * Check for hardware supported perf filters here. To avoid missing
++ * any new added filter in perf, we do a BUILD_BUG_ON check, so make sure
++ * to update CTR_ALLOWED_BRANCH_FILTERS or CTR_EXCLUDE_BRANCH_FILTERS
++ * defines when adding support for it in below function.
++ */
++static void __init check_available_filters(void)
++{
++	u64 ctr_ctl;
++
++	/*
++	 * Ensure both perf branch filter allowed and exclude
++	 * masks are always in sync with the generic perf ABI.
++	 */
++	BUILD_BUG_ON(CTR_PERF_BRANCH_FILTERS != (PERF_SAMPLE_BRANCH_MAX - 1));
++
++	allowed_filters = PERF_SAMPLE_BRANCH_USER      |
++			  PERF_SAMPLE_BRANCH_KERNEL    |
++			  PERF_SAMPLE_BRANCH_ANY       |
++			  PERF_SAMPLE_BRANCH_HW_INDEX  |
++			  PERF_SAMPLE_BRANCH_NO_FLAGS  |
++			  PERF_SAMPLE_BRANCH_NO_CYCLES |
++			  PERF_SAMPLE_BRANCH_TYPE_SAVE;
++
++	csr_write(CSR_CTRCTL, ~0);
++	ctr_ctl = csr_read(CSR_CTRCTL);
++	csr_write(CSR_CTRCTL, 0);
++
++	if (riscv_isa_extension_available(NULL, h))
++		allowed_filters |= PERF_SAMPLE_BRANCH_HV;
++
++	if (ctr_ctl & (CTRCTL_INDCALL_INH | CTRCTL_DIRCALL_INH))
++		allowed_filters |= PERF_SAMPLE_BRANCH_ANY_CALL;
++
++	if (ctr_ctl & (CTRCTL_RET_INH | CTRCTL_TRETINH))
++		allowed_filters |= PERF_SAMPLE_BRANCH_ANY_RETURN;
++
++	if (ctr_ctl & CTRCTL_INDCALL_INH)
++		allowed_filters |= PERF_SAMPLE_BRANCH_IND_CALL;
++
++	if (ctr_ctl & CTRCTL_TKBRINH)
++		allowed_filters |= PERF_SAMPLE_BRANCH_COND;
++
++	if (ctr_ctl & CTRCTL_RASEMU)
++		allowed_filters |= PERF_SAMPLE_BRANCH_CALL_STACK;
++
++	if (ctr_ctl & (CTRCTL_INDOJUMP_INH | CTRCTL_INDJUMP_INH))
++		allowed_filters |= PERF_SAMPLE_BRANCH_IND_JUMP;
++
++	if (ctr_ctl & CTRCTL_DIRCALL_INH)
++		allowed_filters |= PERF_SAMPLE_BRANCH_CALL;
++}
++
++void riscv_pmu_ctr_starting_cpu(void)
++{
++	if (!riscv_isa_extension_available(NULL, SxCTR) ||
++	    !riscv_isa_extension_available(NULL, SSCOFPMF) ||
++	    !riscv_isa_extension_available(NULL, SxCSRIND))
++		return;
++
++	/* Set depth to maximum. */
++	csr_write(CSR_SCTRDEPTH, SCTRDEPTH_MASK);
++}
++
++void riscv_pmu_ctr_dying_cpu(void)
++{
++	if (!riscv_isa_extension_available(NULL, SxCTR) ||
++	    !riscv_isa_extension_available(NULL, SSCOFPMF) ||
++	    !riscv_isa_extension_available(NULL, SxCSRIND))
++		return;
++
++	/* Clear and reset CTR CSRs. */
++	csr_write(CSR_SCTRDEPTH, 0);
++	csr_write(CSR_CTRCTL, 0);
++	riscv_pmu_ctr_reset();
++}
++
++int riscv_pmu_ctr_init(struct riscv_pmu *riscv_pmu)
++{
++	size_t size = sizeof(struct riscv_perf_task_context);
++	struct cpu_hw_events *cpuc;
++	int cpu;
++
++	if (!riscv_isa_extension_available(NULL, SxCTR) ||
++	    !riscv_isa_extension_available(NULL, SSCOFPMF) ||
++	    !riscv_isa_extension_available(NULL, SxCSRIND))
++		return 0;
++
++	riscv_pmu->pmu.task_ctx_cache =
++		kmem_cache_create("ctr_task_ctx", size, sizeof(u64), 0, NULL);
++	if (!riscv_pmu->pmu.task_ctx_cache)
++		return -ENOMEM;
++
++	for_each_possible_cpu(cpu) {
++		cpuc = per_cpu_ptr(riscv_pmu->hw_events, cpu);
++		cpuc->branches = kzalloc(sizeof(struct branch_records), GFP_KERNEL);
++		if (!cpuc->branches) {
++			for_each_possible_cpu(cpu) {
++				cpuc = per_cpu_ptr(riscv_pmu->hw_events, cpu);
++				kfree(cpuc->branches);
++				cpuc->branches = NULL;
++			}
++			kmem_cache_destroy(riscv_pmu->pmu.task_ctx_cache);
++			return -ENOMEM;
++		}
++	}
++
++	check_available_filters();
++
++	/* Set depth to maximum. */
++	csr_write(CSR_SCTRDEPTH, SCTRDEPTH_MASK);
++	riscv_pmu->ctr_depth = ctr_get_depth(csr_read(CSR_SCTRDEPTH));
++
++	pr_info("Perf CTR available, with %d depth\n", riscv_pmu->ctr_depth);
++
++	return 0;
++}
++
++void riscv_pmu_ctr_finish(struct riscv_pmu *riscv_pmu)
++{
++	if (!riscv_pmu_ctr_supported(riscv_pmu))
++		return;
++
++	riscv_pmu->ctr_depth = 0;
++	csr_write(CSR_SCTRDEPTH, 0);
++	csr_write(CSR_CTRCTL, 0);
++	riscv_pmu_ctr_reset();
++
++	kmem_cache_destroy(riscv_pmu->pmu.task_ctx_cache);
++}
+--- a/arch/riscv/include/asm/csr_ind.h
++++ b/arch/riscv/include/asm/csr_ind.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef _ASM_RISCV_CSR_IND_H
++#define _ASM_RISCV_CSR_IND_H
++
++#include <asm/csr.h>
++
++static inline unsigned long csr_ind_read(unsigned int sireg,
++					 unsigned long base,
++					 unsigned long idx)
++{
++	unsigned long val;
++
++	csr_write(CSR_SISELECT, base + idx);
++	switch (sireg) {
++	case CSR_SIREG:
++		val = csr_read(CSR_SIREG);
++		break;
++	case CSR_SIREG2:
++		val = csr_read(CSR_SIREG2);
++		break;
++	case CSR_SIREG3:
++		val = csr_read(CSR_SIREG3);
++		break;
++	default:
++		val = 0;
++		break;
++	}
++	return val;
++}
++
++static inline void csr_ind_write(unsigned int sireg, unsigned long base,
++				 unsigned long idx, unsigned long value)
++{
++	csr_write(CSR_SISELECT, base + idx);
++	switch (sireg) {
++	case CSR_SIREG:
++		csr_write(CSR_SIREG, value);
++		break;
++	case CSR_SIREG2:
++		csr_write(CSR_SIREG2, value);
++		break;
++	case CSR_SIREG3:
++		csr_write(CSR_SIREG3, value);
++		break;
++	}
++}
++
++#endif /* _ASM_RISCV_CSR_IND_H */

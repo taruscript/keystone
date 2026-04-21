@@ -11,9 +11,9 @@ SECTIONS
     PROVIDE( _entry = . );
     *(.reset)
     *(*)
+    . = ALIGN(8);
+    PROVIDE( _dtb = . );
   }
-  . = ALIGN(4);
-  PROVIDE( _dtb = . );
 }
 
 INCLUDE sanctum_params.lds

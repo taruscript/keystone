@@ -29,10 +29,19 @@
 
 typedef unsigned char byte;
 
+#ifndef SANCTUM_SM_SIZE
+#define SANCTUM_SM_SIZE 0x1ff000
+#endif
+
+#if BOOTROM_FAST_BOOT && !BOOTROM_FAST_BOOT_I_KNOW_WHAT_I_AM_DOING
+#error "BOOTROM_FAST_BOOT=1 produces fake SM keys and invalid attestation. " \
+       "Set BOOTROM_FAST_BOOT_I_KNOW_WHAT_I_AM_DOING=1 to override."
+#endif
+
 // Sanctum header fields in DRAM
 extern byte sanctum_dev_public_key[32];
 extern byte sanctum_dev_secret_key[64];
-unsigned int sanctum_sm_size = 0x1ff000;
+unsigned int sanctum_sm_size = SANCTUM_SM_SIZE;
 extern byte sanctum_sm_hash[64];
 extern byte sanctum_sm_public_key[32];
 extern byte sanctum_sm_secret_key[64];
@@ -45,11 +54,19 @@ inline byte random_byte(unsigned int i) {
   return 0xac + (0xdd ^ i);
 }
 
+static void fill_test_bytes(byte* dst, size_t len, byte seed) {
+  for (size_t i = 0; i < len; i++) {
+    dst[i] = seed + i;
+  }
+}
+
 void bootloader() {
 	//*sanctum_sm_size = 0x200;
+#if !BOOTROM_FAST_BOOT
   // Reserve stack space for secrets
   byte scratchpad[128];
   sha3_ctx_t hash_ctx;
+#endif
 
   // TODO: on real device, copy boot image from memory. In simulator, HTIF writes boot image
   // ... SD card to beginning of memory.
@@ -64,17 +81,25 @@ void bootloader() {
    * discussion. For testing purposes, we have no entropy generation.
   */
 
+#if !BOOTROM_FAST_BOOT
   // Create a random seed for keys and nonces from TRNG
   for (unsigned int i=0; i<32; i++) {
     scratchpad[i] = random_byte(i);
   }
+#endif
 
   /* On a real device, the platform must provide a secure root device
      keystore. For testing purposes we hardcode a known private/public
      keypair */
   // TEST Device key
   #include "use_test_keys.h"
-  
+
+#if BOOTROM_FAST_BOOT
+  fill_test_bytes(sanctum_sm_hash, sizeof(sanctum_sm_hash), 0x48);
+  fill_test_bytes(sanctum_sm_public_key, sizeof(sanctum_sm_public_key), 0x70);
+  fill_test_bytes(sanctum_sm_secret_key, sizeof(sanctum_sm_secret_key), 0x53);
+  fill_test_bytes(sanctum_sm_signature, sizeof(sanctum_sm_signature), 0x61);
+#else
   // Derive {SK_D, PK_D} (device keys) from a 32 B random seed
   //ed25519_create_keypair(sanctum_dev_public_key, sanctum_dev_secret_key, scratchpad);
 
@@ -97,6 +122,7 @@ void bootloader() {
   memcpy(scratchpad + 64, sanctum_sm_public_key, 32);
   // Sign (H_SM, PK_SM) with SK_D
   ed25519_sign(sanctum_sm_signature, scratchpad, 64 + 32, sanctum_dev_public_key, sanctum_dev_secret_key);
+#endif
 
   // Clean up
   // Erase SK_D

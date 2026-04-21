@@ -6,6 +6,76 @@
 #include <sbi/sbi_console.h>
 #include "thread.h"
 
+#if defined(KEYSTONE_ENABLE_CTR) && __riscv_xlen == 64
+#define KEYSTONE_CTR_ENABLED 1
+
+#ifndef CSR_MSTATEEN0
+#define CSR_MSTATEEN0 0x30c
+#endif
+#ifndef CSR_SISELECT
+#define CSR_SISELECT 0x150
+#endif
+#ifndef CSR_SIREG
+#define CSR_SIREG 0x151
+#endif
+#ifndef CSR_SCTRCTL
+#define CSR_SCTRCTL 0x14e
+#endif
+#ifndef CSR_SCTRSTATUS
+#define CSR_SCTRSTATUS 0x14f
+#endif
+#ifndef CSR_SCTRDEPTH
+#define CSR_SCTRDEPTH 0x15f
+#endif
+#ifndef CSR_SIREG2
+#define CSR_SIREG2 0x152
+#endif
+#ifndef CSR_SIREG3
+#define CSR_SIREG3 0x153
+#endif
+#ifndef SMSTATEEN0_CTR
+#define SMSTATEEN0_CTR (1ULL << 54)
+#endif
+#ifndef SMSTATEEN0_SVSLCT
+#define SMSTATEEN0_SVSLCT (1ULL << 60)
+#endif
+#ifndef CTR_ENTRIES_FIRST
+#define CTR_ENTRIES_FIRST 0x200
+#endif
+#ifndef CTR_ENTRIES_LAST
+#define CTR_ENTRIES_LAST 0x2ff
+#endif
+
+static inline void ctr_enable_smode_access(void)
+{
+  csr_set(CSR_MSTATEEN0, SMSTATEEN0_CTR | SMSTATEEN0_SVSLCT);
+}
+
+static void ctr_clear_records(void)
+{
+  uintptr_t old_siselect = csr_read(CSR_SISELECT);
+  uintptr_t entry;
+
+  for(entry = CTR_ENTRIES_FIRST; entry <= CTR_ENTRIES_LAST; entry++)
+  {
+    csr_write(CSR_SISELECT, entry);
+    csr_write(CSR_SIREG, 0);
+    csr_write(CSR_SIREG2, 0);
+    csr_write(CSR_SIREG3, 0);
+  }
+
+  csr_write(CSR_SCTRSTATUS, 0);
+  csr_write(CSR_SISELECT, old_siselect);
+}
+#endif
+
+void enable_smode_ctr(void)
+{
+#ifdef KEYSTONE_CTR_ENABLED
+  ctr_enable_smode_access();
+#endif
+}
+
 void switch_vector_enclave(void){
   csr_write(mtvec, &trap_vector_enclave);
 }
@@ -60,6 +130,11 @@ thread){
   thread->prev_csrs.csrname = csr_read(csrname);   \
   csr_write(csrname, tmp);
 
+#define LOCAL_SWAP_CSR_AS(fieldname, csrname) \
+  tmp = thread->prev_csrs.fieldname;                 \
+  thread->prev_csrs.fieldname = csr_read(csrname);   \
+  csr_write(csrname, tmp);
+
   LOCAL_SWAP_CSR(sstatus);
   // These only exist with N extension.
   //LOCAL_SWAP_CSR(sedeleg);
@@ -70,11 +145,21 @@ thread){
   LOCAL_SWAP_CSR(sscratch);
   LOCAL_SWAP_CSR(sepc);
   LOCAL_SWAP_CSR(scause);
-  LOCAL_SWAP_CSR(sbadaddr);
+  LOCAL_SWAP_CSR_AS(sbadaddr, stval);
   LOCAL_SWAP_CSR(sip);
   LOCAL_SWAP_CSR(satp);
 
+#ifdef KEYSTONE_CTR_ENABLED
+  enable_smode_ctr();
+  LOCAL_SWAP_CSR_AS(siselect, CSR_SISELECT);
+  LOCAL_SWAP_CSR_AS(sctrctl, CSR_SCTRCTL);
+  LOCAL_SWAP_CSR_AS(sctrdepth, CSR_SCTRDEPTH);
+  LOCAL_SWAP_CSR_AS(sctrstatus, CSR_SCTRSTATUS);
+  ctr_clear_records();
+#endif
+
 #undef LOCAL_SWAP_CSR
+#undef LOCAL_SWAP_CSR_AS
 }
 
 void swap_prev_mepc(struct thread_state* thread, struct sbi_trap_regs* regs, uintptr_t current_mepc)
@@ -115,5 +200,12 @@ void clean_smode_csrs(struct thread_state* state){
   state->prev_csrs.sbadaddr = 0;
   state->prev_csrs.sip = 0;
   state->prev_csrs.satp = 0;
+
+#ifdef KEYSTONE_CTR_ENABLED
+  state->prev_csrs.siselect = 0;
+  state->prev_csrs.sctrctl = 0;
+  state->prev_csrs.sctrstatus = 0;
+  state->prev_csrs.sctrdepth = 0;
+#endif
 
 }

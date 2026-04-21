@@ -56,12 +56,19 @@ struct csrs
   uintptr_t sscratch;   //Scratch register for supervisor trap handlers.
   uintptr_t sepc;       //Supervisor exception program counter.
   uintptr_t scause;     //Supervisor trap cause.
-  //NOTE: This should be stval, toolchain issue?
-  uintptr_t sbadaddr;   //Supervisor bad address.
+  uintptr_t sbadaddr;   // Supervisor trap value, named sbadaddr for ABI.
   uintptr_t sip;        //Supervisor interrupt pending.
 
   /*  Supervisor Protection and Translation */
   uintptr_t satp;     //Page-table base register.
+
+#if defined(KEYSTONE_ENABLE_CTR) && __riscv_xlen == 64
+  /* Supervisor-visible control transfer records state. */
+  uintptr_t siselect;
+  uintptr_t sctrctl;
+  uintptr_t sctrstatus;
+  uintptr_t sctrdepth;
+#endif
 
 };
 
@@ -80,6 +87,7 @@ void swap_prev_state(struct thread_state* state, struct sbi_trap_regs* regs, int
 void swap_prev_mepc(struct thread_state* state, struct sbi_trap_regs* regs, uintptr_t mepc);
 void swap_prev_mstatus(struct thread_state* state, struct sbi_trap_regs* regs, uintptr_t mstatus);
 void swap_prev_smode_csrs(struct thread_state* thread);
+void enable_smode_ctr(void);
 
 void switch_vector_enclave(void);
 void switch_vector_host(void);

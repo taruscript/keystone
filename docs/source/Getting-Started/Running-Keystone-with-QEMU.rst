@@ -12,3 +12,4 @@ Follow the instructions below to setup a QEMU environment for testing Keystone.
    ./QEMU-Install-Dependencies
    ./QEMU-Compile-Sources
    ./QEMU-Run-Tests
+   ./QEMU-Boot-Options
