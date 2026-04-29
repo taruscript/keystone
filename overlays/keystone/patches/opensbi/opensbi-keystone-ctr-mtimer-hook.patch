@@ -1,0 +1,48 @@
+Phase 2-3b-A: machine timer interrupt callback for Keystone CTR snapshots.
+
+Expose a function-pointer hook in the M-mode trap handler that fires
+on every IRQ_M_TIMER, before sbi_timer_process() forwards the tick to
+S-mode.  Keystone SM uses it to drive ctr_snapshot_take() at the kernel
+timer rate (typically 100 Hz on RISC-V Linux), which gives untrusted-
+side ROP detection coverage even when no Keystone SBI is in flight.
+
+When the pointer is NULL (default) the hook is a no-op, so this patch
+is safe in non-Keystone OpenSBI configurations.
+
+diff --git a/lib/sbi/sbi_trap.c b/lib/sbi/sbi_trap.c
+--- a/lib/sbi/sbi_trap.c
++++ b/lib/sbi/sbi_trap.c
+@@ -22,6 +22,15 @@
+ #include <sbi/sbi_timer.h>
+ #include <sbi/sbi_trap.h>
+
++/*
++ * Keystone CTR snapshot hook, populated by the Security Monitor during
++ * sm_init.  Called on every machine timer interrupt before the standard
++ * sbi_timer_process() handler forwards the tick to S-mode.  Left NULL
++ * in non-Keystone builds, in which case the call site below is a
++ * single null check per MTI.
++ */
++void (*keystone_ctr_on_mtimer)(void) = (void *)0;
++
+ static void __noreturn sbi_trap_error(const char *msg, int rc,
+ 				      ulong mcause, ulong mtval, ulong mtval2,
+ 				      ulong mtinst, struct sbi_trap_regs *regs)
+@@ -198,6 +207,8 @@ static int sbi_trap_nonaia_irq(struct sbi_trap_regs *regs, ulong mcause)
+ 	mcause &= ~(1UL << (__riscv_xlen - 1));
+ 	switch (mcause) {
+ 	case IRQ_M_TIMER:
++		if (keystone_ctr_on_mtimer)
++			keystone_ctr_on_mtimer();
+ 		sbi_timer_process();
+ 		break;
+ 	case IRQ_M_SOFT:
+@@ -221,6 +232,8 @@ static int sbi_trap_aia_irq(struct sbi_trap_regs *regs, ulong mcause)
+ 		mtopi = mtopi >> TOPI_IID_SHIFT;
+ 		switch (mtopi) {
+ 		case IRQ_M_TIMER:
++			if (keystone_ctr_on_mtimer)
++				keystone_ctr_on_mtimer();
+ 			sbi_timer_process();
+ 			break;
+ 		case IRQ_M_SOFT:

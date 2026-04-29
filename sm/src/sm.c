@@ -8,6 +8,7 @@
 #include <crypto.h>
 #include "enclave.h"
 #include "thread.h"
+#include "ctr_snapshot.h"
 #include "platform-hook.h"
 #include "sm-sbi-opensbi.h"
 #include <sbi/sbi_string.h>
@@ -162,6 +163,9 @@ void sm_init(bool cold_boot)
   pmp_set_keystone(sm_region_id, PMP_NO_PERM);
   pmp_set_keystone(os_region_id, PMP_ALL_PERM);
   keystone_ctr_init();
+#ifdef KEYSTONE_ENABLE_CTR
+  ctr_snapshot_register_mtimer_hook();
+#endif
 
   /* Fire platform specific global init */
   if (platform_init_global() != SBI_ERR_SM_ENCLAVE_SUCCESS) {

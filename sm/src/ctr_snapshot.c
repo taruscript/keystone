@@ -109,4 +109,15 @@ const struct ctr_snapshot *ctr_snapshot_get(uint32_t idx)
   return &s_ring[idx % CTR_SNAPSHOT_RING_LEN];
 }
 
+/* Function-pointer hook published by the OpenSBI patch
+ * opensbi-keystone-ctr-mtimer-hook.patch.  When non-NULL the M-mode
+ * trap handler invokes it on every IRQ_M_TIMER, before sbi_timer_process()
+ * forwards the tick to S-mode. */
+extern void (*keystone_ctr_on_mtimer)(void);
+
+void ctr_snapshot_register_mtimer_hook(void)
+{
+  keystone_ctr_on_mtimer = ctr_snapshot_take;
+}
+
 #endif /* KEYSTONE_CTR_ENABLED */

@@ -60,5 +60,12 @@ void ctr_snapshot_take(void);
 uint32_t                   ctr_snapshot_head(void);
 const struct ctr_snapshot *ctr_snapshot_get(uint32_t idx);
 
+/* Register ctr_snapshot_take() as the OpenSBI machine-timer-interrupt
+ * hook (see patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch).
+ * Called once per hart from sm_init after keystone_ctr_init().  After
+ * registration every kernel timer tick drives a snapshot, even when no
+ * Keystone SBI is in flight (Phase 2-3b-A). */
+void ctr_snapshot_register_mtimer_hook(void);
+
 #endif /* KEYSTONE_CTR_ENABLED */
 #endif /* _CTR_SNAPSHOT_H_ */

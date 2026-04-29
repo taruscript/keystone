@@ -33,6 +33,13 @@ $(OPENSBI_TARGET_CONFIGURE): keystone-sm-install
 # Point OpenSBI at the correct location of the SM sources
 OPENSBI_MAKE_ENV += PLATFORM_DIR=$(KEYSTONE_SM_BUILDDIR)/plat/
 
+# Forward KEYSTONE_PLATFORM so the SM's plat/$(PLATFORM)/objects.mk picks
+# the right carray entry (e.g. carray-platform_override_modules-y += generic)
+# and pulls sm_init into the firmware link.  Without this, OpenSBI runs
+# but sm_init is never referenced, leaving the firmware ~360 KiB lighter
+# and the Keystone hooks dead.
+OPENSBI_MAKE_ENV += KEYSTONE_PLATFORM=$(KEYSTONE_PLATFORM)
+
 # For abi issue
 OPENSBI_MAKE_ENV += PLATFORM_RISCV_TOOLCHAIN_DEFAULT=1
 
