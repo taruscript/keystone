@@ -28,5 +28,7 @@ uintptr_t
 sbi_attest_enclave(void* report, void* buf, uintptr_t len);
 uintptr_t
 sbi_get_sealing_key(uintptr_t key_struct, uintptr_t key_ident, uintptr_t len);
+uintptr_t
+sbi_get_ctr_snapshots(void *dest, uintptr_t dest_size, uintptr_t *out_count);
 
 #endif

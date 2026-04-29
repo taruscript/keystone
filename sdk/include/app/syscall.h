@@ -53,4 +53,13 @@ get_sealing_key(
     struct sealing_key* sealing_key_struct, size_t sealing_key_struct_size,
     void* key_ident, size_t key_ident_size);
 
+/* Phase 3-2: copy CTR snapshots from the SM-private ring into the
+ * caller's buffer (must live in EPM, e.g. stack or heap inside the
+ * eapp).  Returns the number of snapshots actually written; the wire
+ * format is struct ctr_snapshot from shared/rop_policy.h.  One call
+ * yields at most floor(runtime staging buffer / sizeof(snapshot))
+ * snapshots (currently 1 per call). */
+int
+get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count);
+
 #endif /* syscall.h */

@@ -33,3 +33,10 @@ get_sealing_key(
       sealing_key_struct, sealing_key_struct_size,
       key_ident, key_ident_size);
 }
+
+/* returns CTR snapshots from the SM-private ring; see syscall.h */
+int
+get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count) {
+  return SYSCALL_3(RUNTIME_SYSCALL_GET_CTR_SNAPSHOTS,
+      dest, dest_size, out_count);
+}

@@ -16,5 +16,6 @@ void tlb_flush(void);
 
 extern unsigned char rt_copy_buffer_1[RISCV_PAGE_SIZE];
 extern unsigned char rt_copy_buffer_2[RISCV_PAGE_SIZE];
+extern unsigned char rt_snapshot_buffer[RISCV_PAGE_SIZE * 2];
 
 #endif /* _RT_UTIL_H_ */

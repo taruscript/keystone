@@ -12,6 +12,13 @@
 unsigned char rt_copy_buffer_1[RISCV_PAGE_SIZE];
 unsigned char rt_copy_buffer_2[RISCV_PAGE_SIZE];
 
+/* Phase 3: dedicated buffer for ctr_snapshot transfers (~6 KiB each).
+ * RISCV_PAGE_SIZE (4 KiB) is too small for one snapshot, so reserve two
+ * pages to hold a single snapshot at a time.  The SDK helper paginates
+ * the eapp's request through this buffer, copying one snapshot per
+ * SBI round-trip. */
+unsigned char rt_snapshot_buffer[RISCV_PAGE_SIZE * 2];
+
 size_t rt_util_getrandom(void* vaddr, size_t buflen){
   size_t remaining = buflen;
   uintptr_t rnd;

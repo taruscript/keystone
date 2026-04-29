@@ -13,6 +13,7 @@
 #include "util/rt_util.h"
 
 #include "call/syscall_nums.h"
+#include "rop_policy.h"   /* struct ctr_snapshot for RUNTIME_SYSCALL_GET_CTR_SNAPSHOTS */
 
 #ifdef USE_IO_SYSCALL
 #include "call/io_wrap.h"
@@ -207,6 +208,33 @@ void handle_syscall(struct encl_ctx* ctx)
     /* Delete key from copy buffer */
     memset(rt_copy_buffer_1, 0x00, sizeof(rt_copy_buffer_1));
 
+    break;
+
+  case(RUNTIME_SYSCALL_GET_CTR_SNAPSHOTS):;
+    /* Phase 3-2: forward to SBI via the runtime-side staging buffer.
+     * arg0 = user-space dest pointer (eapp memory)
+     * arg1 = dest buffer size in bytes
+     * arg2 = optional user-space pointer to receive the count
+     *
+     * One round-trip returns up to floor(rt_snapshot_buffer / sizeof(snap))
+     * snapshots; the SM has no cursor so calling again returns the same
+     * window.  Phase 3-3 will add pagination if more than one snapshot
+     * per call is required. */
+    {
+      uintptr_t batch_count = 0;
+      ret = sbi_get_ctr_snapshots(rt_snapshot_buffer,
+                                    sizeof(rt_snapshot_buffer),
+                                    &batch_count);
+      if (!ret && batch_count > 0) {
+        size_t copy_bytes = batch_count * sizeof(struct ctr_snapshot);
+        if (copy_bytes > arg1)
+          copy_bytes = arg1;
+        copy_to_user((void *)arg0, rt_snapshot_buffer, copy_bytes);
+      }
+      if (arg2) {
+        copy_to_user((void *)arg2, &batch_count, sizeof(batch_count));
+      }
+    }
     break;
 
 

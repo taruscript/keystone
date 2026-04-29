@@ -76,3 +76,22 @@ uintptr_t
 sbi_get_sealing_key(uintptr_t key_struct, uintptr_t key_ident, uintptr_t len) {
   return SBI_CALL_3(SBI_EXT_EXPERIMENTAL_KEYSTONE_ENCLAVE, SBI_SM_GET_SEALING_KEY, key_struct, key_ident, len);
 }
+
+/* Phase 3-2: ask the SM to copy snapshots into the runtime-side buffer.
+ * The SBI returns the SBI_ERR_* status in a0 and the number of snapshots
+ * actually written in a1; we capture both as inline-asm outputs to avoid
+ * relying on register liveness between statements. */
+uintptr_t
+sbi_get_ctr_snapshots(void *dest, uintptr_t dest_size, uintptr_t *out_count) {
+  register uintptr_t a0 __asm__("a0") = (uintptr_t)dest;
+  register uintptr_t a1 __asm__("a1") = (uintptr_t)dest_size;
+  register uintptr_t a6 __asm__("a6") = SBI_SM_GET_CTR_SNAPSHOTS;
+  register uintptr_t a7 __asm__("a7") = SBI_EXT_EXPERIMENTAL_KEYSTONE_ENCLAVE;
+  __asm__ volatile("ecall"
+                   : "+r"(a0), "+r"(a1)
+                   : "r"(a6), "r"(a7)
+                   : "memory");
+  if (out_count)
+    *out_count = a1;
+  return a0;
+}
