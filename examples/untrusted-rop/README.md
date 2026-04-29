@@ -77,6 +77,11 @@ cat /tmp/mon/pkg/report.json | head
 
 ## 既知の限界 / 次の改善
 
+> **検知ロジックは heuristic ベース**: 現状の検知は `near_run >= 5`
+> (同一 from-PC からの連続 RETURN)という demo-tuned ヒューリスティック
+> に依存している。これを CFG ベースの厳密検証に置き換える計画は
+> [`docs/cfa-design.md`](../../docs/cfa-design.md) を参照(Phase 4〜7)。
+
 1. **タイミング**: CTR は per-CPU で 256 entry / 約 25μs で一周。
    exploit と monitor-rop の起動間隔が長いと、daemon の ROP 痕跡が
    他プロセスの分岐で上書きされる。`win()` で `pause()` してプロセス
@@ -85,13 +90,22 @@ cat /tmp/mon/pkg/report.json | head
 2. **satp フィルタ未実装**: SM ring には全 U-mode プロセスの分岐が
    混在する。monitor-rop は最近の snapshot を返してもらうだけなので
    daemon 以外の snapshot がヒットすると false negative になる可能性。
-   設計書 §8 の satp フィルタ実装が次の改善ポイント。
+   `docs/untrusted-rop-design.md` §8 の satp フィルタ実装が次の改善
+   ポイント(CFA 化と合わせて Phase 4 で対応予定)。
 
 3. **Linker relax 起因のアドレス変動**: `rop_step` / `win` のアドレス
    はビルドのたびに変わりうる。`exploit.py` の定数を毎回更新する必要
    がある(daemon の stderr で確認できるので運用上は許容)。
+   CFA 化後は binary hash + CFG が attestation に同梱されるので、
+   verifier 側で symbol→addr の解決を自動化できる。
 
 4. **gadget 単独**: 現在のチェーンは `rop_step` と `win` だけ。
    実用的な ROP は register 操作 / syscall 呼び出しなどを含むが、
    検知側は分岐パターンだけ見るので、単純チェーンでも検知の論証
-   としては成立する。
+   としては成立する。CFA 化すれば任意の gadget 構成でも CFG 違反
+   として検出できる。
+
+5. **検知ロジックの脆さ**: `near_run >= 5` は本 demo の `rop_step`
+   gadget(同一 callsite からの直接 ret 連発)に合わせて調整した値。
+   forwarding gadget や stack pivot を含む実ROP は逃れられる。
+   詳細と恒久対策は `docs/cfa-design.md` を参照。

@@ -9,6 +9,32 @@ Enclave を**監視・署名エンジン**として使う構成へ転換する�
 
 ---
 
+## 0. 実装ステータス(2026-04-30 時点)
+
+| Phase / Step | 内容 | 状態 |
+|-------------|------|------|
+| **Phase 1** | SM が CTR 専有(`mstateen0[CTR]=0`)、S-mode から HW で trap | ✓ 実装・QEMU 検証済み |
+| **Phase 2** | snapshot ring + per-trap hook + alert 検知 | ✓ ring 256 slots、preserved evidence buffer 含 |
+| **Phase 3 (A)** | monitor enclave + Ed25519 署名済みレポート | ✓ `examples/monitor-rop/` |
+| **Step C** | tamper シミュ → `ALERT_SCTRCTL_DRIFT` 遠隔検証 | ✓ `KEYSTONE_DEBUG_TAMPER_SIM=1` |
+| **Step D** | untrusted Linux プロセスの ROP 検知 end-to-end | ✓ `examples/untrusted-rop/`、ただし **heuristic ベース** |
+
+### Step D の現状の弱点
+
+検出は `near_run >= 5`(5 連続の近接 source-PC からの RETURN)という
+heuristic に依存している。これは demo 用 `rop_step` gadget の特徴
+(同一アドレスからの ret 連発)に強くフィットしているが、汎用 ROP に
+対する robustness、false positive 抑制の根拠が薄い。
+
+### 次フェーズ: CFA への移行
+
+ベンダー(プログラム提供者)の CFG 知識を verifier 側で活用し、
+heuristic を撤去する計画を **[cfa-design.md](./cfa-design.md)** に
+まとめている(Phase 4〜7)。本 design は Phase 1〜3 + C + D の設計を
+記録するものとして残し、以降の発展は CFA 設計書を参照すること。
+
+---
+
 ## 1. 目的
 
 - 通常の Linux プロセス(例: ネットワークデーモン、パーサ)が ROP 攻撃を受けたとき、
@@ -280,33 +306,45 @@ target アプリ自体の検知は逃げられない。
 
 ## 10. 段階的実装プラン
 
-### Phase 1: SM が CTR を専有
+### Phase 1: SM が CTR を専有 ✓
 - `mstateen0[CTR]=0` を維持
 - `sm_init` で SM が `sctrctl`, `sctrdepth` を直接設定
 - Linux からは CTR が見えなくなることを確認
+- **実装**: `sm/src/thread.c`(`keystone_ctr_init()`)、`sm/src/sm.c`
+- **検証**: `/tmp/probe`(U-mode csrr 0x14e → SIGILL)、`perf record -j any` 空、`/proc/cpuinfo` から ssctr 消滅
 
-### Phase 2: 周期 snapshot
-- M-mode timer ハンドラに snapshot 採取を追加
-- ring buffer に蓄積、SM 領域に格納されることを `mstatus`/PMP で確認
-- 1 プロセスを意図的に動かし、snapshot に分岐が記録されることを確認
+### Phase 2: 周期 snapshot ✓
+- M-mode timer ハンドラに snapshot 採取を追加 → 後に **per-trap hook へ拡張**
+- ring buffer(256 slots)に蓄積、SM 領域に格納
+- alert 立った snapshot は **preserved evidence buffer** に COPY して ring 一周耐性を持たせる
+- **実装**: `sm/src/ctr_snapshot.{c,h}`、`overlays/keystone/patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch`(現在は MTI 限定でなく全 trap で発火)
 
-### Phase 3: SBI クエリと enclave 解析
-- `sbi_keystone_rop_query` を実装
-- `monitor-eapp` を作り、snapshot を取得し `ctr_rop_analyze_buf` で解析
-- ROP 検知フラグが立つこと(後述デモで)
+### Phase 3: SBI クエリと enclave 解析 ✓
+- `SBI_SM_GET_CTR_SNAPSHOTS = 3007` を実装
+- `monitor-eapp` が snapshot を取得し ROP 解析を実施
+- **実装**: `sm/src/enclave.c`(`get_ctr_snapshots`)、`examples/monitor-rop/`
 
-### Phase 4: 署名とリモート検証
-- enclave 内で Ed25519 署名
-- `verifier/verify.cpp` を流用して署名検証
+### Phase 4: 署名とリモート検証 ✓
+- enclave 内で `attest_enclave` 経由 Ed25519 署名
+- `examples/monitor-rop/verifier/verify.cpp` で検証
+- **検証**: signed report の Signatures VALID 確認
 
-### Phase 5: 改ざん耐性デモ
-- 攻撃者役で `csrw sctrctl, 0` を試み、SM の illegal-insn handler が捕捉して
-  `ALERT_CTR_TAMPER` フラグが立つことを確認
-- snapshot ring 自体への書き込み試行(PMP 違反で死ぬ)を確認
+### Phase 5: 改ざん耐性デモ ✓ (= Step C)
+- `KEYSTONE_DEBUG_TAMPER_SIM=1` で `SBI_SM_TAMPER_SIM` を有効化
+- SM が `sctrctl=0` を一瞬書いて snapshot 取得 → restore
+- snapshot に `CTR_ALERT_SCTRCTL_DRIFT` が立ち、署名済みレポートで遠隔検証可能
+- **実装**: `sm/src/sm-sbi.c`、`sm/src/ctr_snapshot.c`
+- **検証**: monitor-rop の Alert flags = `0x2 [SCTRCTL_DRIFT]`
 
-### Phase 6: untrusted-rop デモ
-- 旧 `examples/telnet-rop` の eapp を Linux ユーザ空間プロセスに移植
-- 同じ `exploit.py` で攻撃を撃ち、monitor-eapp 経由で署名付き ROP 検知レポートを得る
+### Phase 6: untrusted-rop デモ ✓ (= Step D)
+- 旧 `examples/telnet-rop` の eapp を **Linux ユーザ空間プロセス** に移植
+- `examples/untrusted-rop/vuln/server.c`(脆弱 daemon)
+- `exploit.py` で TCP 経由 ROP chain 送信
+- ホストから `run-from-host.sh` で全自動実行
+- **検出**: heuristic(`near_run >= 5` 連続近接 source RETURN)で `CTR_ALERT_ROP_LIKELY` 発火
+- **検証**: monitor-rop レポートに `Verdict: *** ROP ATTACK DETECTED ***`
+- ⚠ **限界**: heuristic の robustness は demo-tuned。CFA への移行を **Phase 7+** で計画
+  → [cfa-design.md](./cfa-design.md) 参照
 
 ---
 
