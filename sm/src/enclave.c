@@ -712,6 +712,26 @@ unsigned long get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
   }
 
   head = ctr_snapshot_head();
+
+  /* Step C: if any slot has tripped an alert since last check, prepend
+   * it so the monitor enclave sees it before the runtime buffer fills.
+   * Without this the most-recent-first walk buries tampered snapshots
+   * behind ~10 MTI samples between tamper_sim() and get_ctr_snapshots(). */
+  uint32_t alert_idx = ctr_snapshot_last_alert();
+  if (alert_idx != CTR_SNAPSHOT_NO_ALERT &&
+      remaining >= sizeof(struct ctr_snapshot)) {
+    const struct ctr_snapshot *s = ctr_snapshot_get(alert_idx);
+    if (s->mtime != 0) {
+      if (copy_from_sm(cursor, (void *)s, sizeof(*s))) {
+        ret = SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+        goto unlock;
+      }
+      cursor    += sizeof(*s);
+      remaining -= sizeof(*s);
+      count++;
+    }
+  }
+
   for (uint32_t i = 0; i < CTR_SNAPSHOT_RING_LEN; i++) {
     uint32_t idx;
     const struct ctr_snapshot *s;
@@ -720,6 +740,11 @@ unsigned long get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
       break;
 
     idx = (head + CTR_SNAPSHOT_RING_LEN - 1u - i) % CTR_SNAPSHOT_RING_LEN;
+
+    /* Already returned the alert slot above; skip the duplicate. */
+    if (idx == alert_idx)
+      continue;
+
     s = ctr_snapshot_get(idx);
 
     /* Slot never written since boot -- the rest of the ring is also empty

@@ -31,6 +31,7 @@
  * PMP_NO_PERM, so untrusted Linux cannot read or write these bytes.  */
 static struct ctr_snapshot s_ring[CTR_SNAPSHOT_RING_LEN];
 static uint32_t            s_head;
+static uint32_t            s_last_alert = CTR_SNAPSHOT_NO_ALERT;
 
 /* Read one CTR entry through SISELECT/SIREG{,2,3}.  Mirrors the helper
  * in ctr_rop.c so the snapshot path stays self-contained -- the rop.c
@@ -96,7 +97,17 @@ void ctr_snapshot_take(void)
    * the next branch, which is cheaper than 256 indirect writes. */
   csr_write(CSR_SCTRSTATUS, 0);
 
+  /* Remember the slot if it tripped a drift alert so consumers can fetch
+   * it even after many newer snapshots have buried it in the ring. */
+  if (slot->alert_flags != CTR_ALERT_NONE)
+    s_last_alert = s_head;
+
   s_head = (s_head + 1u) % CTR_SNAPSHOT_RING_LEN;
+}
+
+uint32_t ctr_snapshot_last_alert(void)
+{
+  return s_last_alert;
 }
 
 uint32_t ctr_snapshot_head(void)

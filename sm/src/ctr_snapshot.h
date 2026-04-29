@@ -42,6 +42,12 @@ void ctr_snapshot_take(void);
 uint32_t                   ctr_snapshot_head(void);
 const struct ctr_snapshot *ctr_snapshot_get(uint32_t idx);
 
+/* Step C: ring slot of the most recent snapshot with non-zero
+ * alert_flags, or CTR_SNAPSHOT_NO_ALERT when nothing has tripped a
+ * baseline-drift check.  Maintained by ctr_snapshot_take(). */
+#define CTR_SNAPSHOT_NO_ALERT  0xffffffffu
+uint32_t ctr_snapshot_last_alert(void);
+
 /* Register ctr_snapshot_take() as the OpenSBI machine-timer-interrupt
  * hook (see patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch).
  * Called once per hart from sm_init after keystone_ctr_init().  After
