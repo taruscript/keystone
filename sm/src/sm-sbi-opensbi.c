@@ -13,6 +13,7 @@
 #include "sm-sbi.h"
 #include "sm.h"
 #include "cpu.h"
+#include "ctr_snapshot.h"
 
 static int sbi_ecall_keystone_enclave_handler(unsigned long extid, unsigned long funcid,
                      const struct sbi_trap_regs *regs,
@@ -20,6 +21,22 @@ static int sbi_ecall_keystone_enclave_handler(unsigned long extid, unsigned long
                      struct sbi_trap_info *out_trap)
 {
   uintptr_t retval;
+
+#ifdef KEYSTONE_CTR_ENABLED
+  /* Phase 2-3b-D: every Keystone SBI ecall is an M-mode entry point we
+   * trust, so seize the moment to snapshot the live CTR before the SM
+   * starts mutating CSR state.  Sampling rate = Keystone SBI rate;
+   * Phase 2-3b-A will add an OpenSBI-level MTI hook for kernel-tick
+   * coverage. */
+  ctr_snapshot_take();
+  {
+    uint32_t prev = (ctr_snapshot_head() + CTR_SNAPSHOT_RING_LEN - 1u)
+                    % CTR_SNAPSHOT_RING_LEN;
+    const struct ctr_snapshot *s = ctr_snapshot_get(prev);
+    sbi_printf("[SM] ctr_snapshot[%u] funcid=%lu depth=%u alert=0x%x\n",
+               prev, funcid, s->depth, s->alert_flags);
+  }
+#endif
 
   if (funcid <= FID_RANGE_DEPRECATED) { return SBI_ERR_SM_DEPRECATED; }
   else if (funcid <= FID_RANGE_HOST)
