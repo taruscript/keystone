@@ -24,9 +24,13 @@
 
 #ifdef KEYSTONE_CTR_ENABLED
 
-/* SM-private ring depth.  64 slots * sizeof(ctr_snapshot) ~= 384 KiB,
- * comfortably inside KEYSTONE_SMM_SIZE (2 MiB). */
-#define CTR_SNAPSHOT_RING_LEN      64
+/* SM-private ring depth.  256 slots * sizeof(ctr_snapshot) ~= 1.5 MiB
+ * which fits inside KEYSTONE_SMM_SIZE (2 MiB).  At ~100 Hz MTI sampling
+ * this gives roughly 2.5 s of history -- enough for a host-side
+ * orchestration script (SSH dispatch, exploit, then monitor-rop) to
+ * fetch a snapshot taken while the targeted untrusted process was
+ * still mid-ROP. */
+#define CTR_SNAPSHOT_RING_LEN      256
 
 /* Capture one CTR snapshot into the next ring slot.  Walks every CTR
  * entry index, skips invalid ones, records satp and mtime, and verifies
@@ -48,11 +52,18 @@ const struct ctr_snapshot *ctr_snapshot_get(uint32_t idx);
 #define CTR_SNAPSHOT_NO_ALERT  0xffffffffu
 uint32_t ctr_snapshot_last_alert(void);
 
-/* Register ctr_snapshot_take() as the OpenSBI machine-timer-interrupt
- * hook (see patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch).
+/* Returns the most recent alert-bearing snapshot, COPIED out of the
+ * rotating ring into a stable evidence buffer at the moment the alert
+ * tripped.  Survives any number of subsequent ring overwrites.  NULL
+ * when the SM has never seen an alert since boot. */
+const struct ctr_snapshot *ctr_snapshot_get_preserved_alert(void);
+
+/* Register ctr_snapshot_take() as the OpenSBI per-trap hook
+ * (see patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch).
  * Called once per hart from sm_init after keystone_ctr_init().  After
- * registration every kernel timer tick drives a snapshot, even when no
- * Keystone SBI is in flight (Phase 2-3b-A). */
+ * registration every M-mode trap entry drives a snapshot -- timer
+ * interrupts, kernel SBI ecalls, IPIs, and exceptions all sample CTR
+ * before any handler processes them. */
 void ctr_snapshot_register_mtimer_hook(void);
 
 #endif /* KEYSTONE_CTR_ENABLED */

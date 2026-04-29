@@ -1,10 +1,18 @@
-Phase 2-3b-A: machine timer interrupt callback for Keystone CTR snapshots.
+Hook the Keystone SM into every M-mode trap entry, not just MTI.
 
-Expose a function-pointer hook in the M-mode trap handler that fires
-on every IRQ_M_TIMER, before sbi_timer_process() forwards the tick to
-S-mode.  Keystone SM uses it to drive ctr_snapshot_take() at the kernel
-timer rate (typically 100 Hz on RISC-V Linux), which gives untrusted-
-side ROP detection coverage even when no Keystone SBI is in flight.
+Earlier the hook only fired on machine-timer interrupts (~100 Hz), which
+made the snapshot ring miss almost every short-lived ROP attack on the
+untrusted side -- ROP chains complete in ~1 microsecond and CTR rolls
+over within ~25 microseconds of normal U-mode activity.
+
+Move the hook to the entry of `sbi_trap_handler` so the SM samples CTR
+on every M-mode trap: every kernel SBI ecall (`SBI_SET_TIMER`, etc.),
+every machine timer interrupt, every IPI, every external interrupt,
+every exception.  In particular this catches the SBI calls Linux makes
+right after a userspace process performs a syscall (e.g. write() or
+pause() after a successful ROP chain), at which point CTR still holds
+the gadget's RETURN entries because U-mode hasn't run between the
+syscall trap and the SBI ecall.
 
 When the pointer is NULL (default) the hook is a no-op, so this patch
 is safe in non-Keystone OpenSBI configurations.
@@ -12,37 +20,33 @@ is safe in non-Keystone OpenSBI configurations.
 diff --git a/lib/sbi/sbi_trap.c b/lib/sbi/sbi_trap.c
 --- a/lib/sbi/sbi_trap.c
 +++ b/lib/sbi/sbi_trap.c
-@@ -22,6 +22,15 @@
+@@ -22,6 +22,19 @@
  #include <sbi/sbi_timer.h>
  #include <sbi/sbi_trap.h>
 
 +/*
 + * Keystone CTR snapshot hook, populated by the Security Monitor during
-+ * sm_init.  Called on every machine timer interrupt before the standard
-+ * sbi_timer_process() handler forwards the tick to S-mode.  Left NULL
-+ * in non-Keystone builds, in which case the call site below is a
-+ * single null check per MTI.
++ * sm_init.  Called at the entry of every M-mode trap (timer interrupts,
++ * IPIs, external interrupts, SBI ecalls, exceptions) before the trap is
++ * dispatched, so the SM samples CTR on essentially every U-mode -> M-mode
++ * transition without busy-looping in M-mode.  Critically, this fires on
++ * the SBI ecalls Linux makes from S-mode right after a userspace syscall,
++ * which is when CTR still holds the most recent U-mode branches.  Left
++ * NULL in non-Keystone builds, in which case the call site is a single
++ * null check per trap.
 + */
-+void (*keystone_ctr_on_mtimer)(void) = (void *)0;
++void (*keystone_ctr_on_trap)(void) = (void *)0;
 +
  static void __noreturn sbi_trap_error(const char *msg, int rc,
  				      ulong mcause, ulong mtval, ulong mtval2,
  				      ulong mtinst, struct sbi_trap_regs *regs)
-@@ -198,6 +207,8 @@ static int sbi_trap_nonaia_irq(struct sbi_trap_regs *regs, ulong mcause)
- 	mcause &= ~(1UL << (__riscv_xlen - 1));
- 	switch (mcause) {
- 	case IRQ_M_TIMER:
-+		if (keystone_ctr_on_mtimer)
-+			keystone_ctr_on_mtimer();
- 		sbi_timer_process();
- 		break;
- 	case IRQ_M_SOFT:
-@@ -221,6 +232,8 @@ static int sbi_trap_aia_irq(struct sbi_trap_regs *regs, ulong mcause)
- 		mtopi = mtopi >> TOPI_IID_SHIFT;
- 		switch (mtopi) {
- 		case IRQ_M_TIMER:
-+			if (keystone_ctr_on_mtimer)
-+				keystone_ctr_on_mtimer();
- 			sbi_timer_process();
- 			break;
- 		case IRQ_M_SOFT:
+@@ -274,6 +287,9 @@ struct sbi_trap_regs *sbi_trap_handler(struct sbi_trap_regs *regs)
+ 	ulong mtval = csr_read(CSR_MTVAL), mtval2 = 0, mtinst = 0;
+ 	struct sbi_trap_info trap;
+
++	if (keystone_ctr_on_trap)
++		keystone_ctr_on_trap();
++
+ 	if (misa_extension('H')) {
+ 		mtval2 = csr_read(CSR_MTVAL2);
+ 		mtinst = csr_read(CSR_MTINST);

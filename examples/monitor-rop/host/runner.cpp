@@ -50,6 +50,7 @@ static void print_monitor_report(Report& report) {
   if (mr->alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf(" [MSTATEEN_DRIFT]");
   if (mr->alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf(" [SCTRCTL_DRIFT]");
   if (mr->alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf(" [SCTRDEPTH_DRIFT]");
+  if (mr->alert_flags & CTR_ALERT_ROP_LIKELY)      printf(" [ROP_LIKELY]");
   printf("\n");
   printf("ret / call     : %u / %u\n", mr->ret_count, mr->call_count);
   printf("gadget chains  : %u\n", mr->gadget_count);

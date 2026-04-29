@@ -64,8 +64,11 @@ static void analyze(struct monitor_report *out, const struct ctr_snapshot *s) {
   out->call_count   = call_n;
   out->gadget_count = gad;
   out->entry_count  = cap;
+  /* ROP if the SM already flagged the snapshot, or the eapp's own
+   * heuristic (excess of returns + gadget chain count) thinks so. */
   out->verdict =
-    ((ret_n > call_n + (uint32_t)ROP_RETURN_EXCESS) ||
+    ((s->alert_flags & CTR_ALERT_ROP_LIKELY) ||
+     (ret_n >= 10u && ret_n > call_n + 10u) ||
      (gad   > (uint32_t)ROP_GADGET_THRESH))
     ? MONITOR_VERDICT_ROP : MONITOR_VERDICT_NORMAL;
 }
@@ -78,13 +81,6 @@ int main(void) {
   unsigned char nonce[32] = {0};
   unsigned long copy_len = retdata.size < 32u ? retdata.size : 32u;
   copy_from_shared(nonce, retdata.offset, copy_len);
-
-  /* ── Step 1.5: ask the SM to land a tampered snapshot in the ring.
-   * Only takes effect if the SM was built with KEYSTONE_DEBUG_TAMPER_SIM=1;
-   * otherwise tamper_sim() returns SBI_ERR_SM_NOT_IMPLEMENTED and we just
-   * see the natural ring contents.  Used to demonstrate that the
-   * CTR_ALERT_SCTRCTL_DRIFT flag actually surfaces end-to-end. */
-  (void)tamper_sim();
 
   /* ── Step 2: Pull the latest snapshot from the SM ring ─────────────── */
   size_t sn_count = 0;

@@ -60,6 +60,7 @@ static int interpret_monitor(Report& report) {
   if (mr->alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf("  ← MSTATEEN drift");
   if (mr->alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf("  ← SCTRCTL drift");
   if (mr->alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf("  ← SCTRDEPTH drift");
+  if (mr->alert_flags & CTR_ALERT_ROP_LIKELY)      printf("  ← ROP_LIKELY (auto)");
   printf("\n");
   printf("ret / call     : %u / %u\n", mr->ret_count, mr->call_count);
   printf("short gadgets  : %u\n",  mr->gadget_count);

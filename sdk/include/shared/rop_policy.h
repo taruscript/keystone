@@ -59,6 +59,10 @@ struct rop_ctr_entry {
 #define CTR_ALERT_MSTATEEN_DRIFT   (1u << 0)
 #define CTR_ALERT_SCTRCTL_DRIFT    (1u << 1)
 #define CTR_ALERT_SCTRDEPTH_DRIFT  (1u << 2)
+/* Heuristic auto-flag: ret_count >> call_count in this snapshot --
+ * the SM raises this whenever a sample's branch trace looks like
+ * a ROP gadget chain (many RETURNs with no matching CALLs). */
+#define CTR_ALERT_ROP_LIKELY       (1u << 3)
 
 struct ctr_snapshot {
   uint64_t mtime;           /* mtime CSR value at capture                  */
