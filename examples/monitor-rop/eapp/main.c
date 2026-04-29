@@ -79,6 +79,13 @@ int main(void) {
   unsigned long copy_len = retdata.size < 32u ? retdata.size : 32u;
   copy_from_shared(nonce, retdata.offset, copy_len);
 
+  /* ── Step 1.5: ask the SM to land a tampered snapshot in the ring.
+   * Only takes effect if the SM was built with KEYSTONE_DEBUG_TAMPER_SIM=1;
+   * otherwise tamper_sim() returns SBI_ERR_SM_NOT_IMPLEMENTED and we just
+   * see the natural ring contents.  Used to demonstrate that the
+   * CTR_ALERT_SCTRCTL_DRIFT flag actually surfaces end-to-end. */
+  (void)tamper_sim();
+
   /* ── Step 2: Pull the latest snapshot from the SM ring ─────────────── */
   size_t sn_count = 0;
   int rc = get_ctr_snapshots(&snap, sizeof(snap), &sn_count);
