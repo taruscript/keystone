@@ -40,3 +40,9 @@ get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count) {
   return SYSCALL_3(RUNTIME_SYSCALL_GET_CTR_SNAPSHOTS,
       dest, dest_size, out_count);
 }
+
+/* see syscall.h */
+int
+tamper_sim(void) {
+  return SYSCALL_0(RUNTIME_SYSCALL_TAMPER_SIM);
+}

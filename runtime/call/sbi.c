@@ -77,6 +77,15 @@ sbi_get_sealing_key(uintptr_t key_struct, uintptr_t key_ident, uintptr_t len) {
   return SBI_CALL_3(SBI_EXT_EXPERIMENTAL_KEYSTONE_ENCLAVE, SBI_SM_GET_SEALING_KEY, key_struct, key_ident, len);
 }
 
+/* Step C: invoke the SM's tamper-simulation SBI.  Returns
+ * SBI_ERR_SM_NOT_IMPLEMENTED when the SM was built without
+ * KEYSTONE_DEBUG_TAMPER_SIM, in which case callers should treat the
+ * call as a no-op. */
+uintptr_t
+sbi_tamper_sim(void) {
+  return SBI_CALL_0(SBI_EXT_EXPERIMENTAL_KEYSTONE_ENCLAVE, SBI_SM_TAMPER_SIM);
+}
+
 /* Phase 3-2: ask the SM to copy snapshots into the runtime-side buffer.
  * The SBI returns the SBI_ERR_* status in a0 and the number of snapshots
  * actually written in a1; we capture both as inline-asm outputs to avoid

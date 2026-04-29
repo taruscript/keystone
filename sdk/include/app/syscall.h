@@ -62,4 +62,12 @@ get_sealing_key(
 int
 get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count);
 
+/* Step C: ask the SM to simulate a CTR-config tamper attempt.  Available
+ * only when the SM was built with KEYSTONE_DEBUG_TAMPER_SIM=1; production
+ * builds return SBI_ERR_SM_NOT_IMPLEMENTED, which the caller can ignore.
+ * The simulation lands a snapshot with CTR_ALERT_SCTRCTL_DRIFT in the
+ * SM ring, ready to be picked up by a subsequent get_ctr_snapshots(). */
+int
+tamper_sim(void);
+
 #endif /* syscall.h */

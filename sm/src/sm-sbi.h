@@ -42,4 +42,7 @@ unsigned long
 sbi_sm_get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
                           unsigned long *out_count);
 
+unsigned long
+sbi_sm_tamper_sim(void);
+
 #endif

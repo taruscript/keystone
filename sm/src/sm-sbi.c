@@ -10,6 +10,7 @@
 #include "platform-hook.h"
 #include "plugins/plugins.h"
 #include "ctr_rop.h"        /* for KEYSTONE_CTR_ENABLED guard */
+#include "ctr_snapshot.h"
 #include <sbi/riscv_asm.h>
 #include <sbi/sbi_console.h>
 
@@ -85,6 +86,34 @@ unsigned long sbi_sm_get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
   return get_ctr_snapshots(dest, dest_size, out_count, cpu_get_enclave_id());
 #else
   if (out_count) *out_count = 0;
+  return SBI_ERR_SM_NOT_IMPLEMENTED;
+#endif
+}
+
+/* Phase 2-5 / Step C: simulate a CTR-config tamper attempt and capture the
+ * resulting drift via a snapshot.  Compiled in only with
+ * KEYSTONE_DEBUG_TAMPER_SIM=1 so production firmware never carries the
+ * code that intentionally clobbers SCTRCTL.  The captured snapshot lands
+ * in the SM-private ring with CTR_ALERT_SCTRCTL_DRIFT set, and the next
+ * monitor enclave that pulls the ring will surface it through its signed
+ * verdict. */
+#ifndef CTRCTL_U_ENABLE
+#define CTRCTL_U_ENABLE 0x1UL
+#endif
+
+unsigned long sbi_sm_tamper_sim(void)
+{
+#if defined(KEYSTONE_CTR_ENABLED) && defined(KEYSTONE_DEBUG_TAMPER_SIM)
+  /* attacker-style write: zero out sctrctl to halt U-mode recording */
+  csr_write(CSR_SCTRCTL, 0);
+  /* sample now -- snapshot_check_baseline() will spot the drift */
+  ctr_snapshot_take();
+  /* restore the Phase-1 baseline so subsequent samples are clean */
+  csr_write(CSR_SCTRCTL, CTRCTL_U_ENABLE);
+  sbi_printf("[SM] TAMPER SIM: forced sctrctl=0, snapshot captured, "
+             "sctrctl restored (alert flag should be set)\n");
+  return 0;
+#else
   return SBI_ERR_SM_NOT_IMPLEMENTED;
 #endif
 }

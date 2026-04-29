@@ -210,6 +210,13 @@ void handle_syscall(struct encl_ctx* ctx)
 
     break;
 
+  case(RUNTIME_SYSCALL_TAMPER_SIM):;
+    /* Step C: forward to the SM's tamper-simulation SBI.  No buffers,
+     * no user pointers -- the call is purely a side-effect that lands
+     * a tampered snapshot in the SM ring. */
+    ret = sbi_tamper_sim();
+    break;
+
   case(RUNTIME_SYSCALL_GET_CTR_SNAPSHOTS):;
     /* Phase 3-2: forward to SBI via the runtime-side staging buffer.
      * arg0 = user-space dest pointer (eapp memory)

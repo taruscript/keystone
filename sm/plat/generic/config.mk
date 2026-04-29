@@ -19,3 +19,10 @@ platform-cflags-y = -I$(KEYSTONE_SM)/src -I$(src_dir)/platform/$(PLATFORM)/inclu
 ifeq ($(KEYSTONE_ENABLE_CTR),1)
 platform-cflags-y += -DKEYSTONE_ENABLE_CTR=1
 endif
+
+# Phase 2-5 / Step C: simulated CTR tamper SBI for ALERT_* flag demos.
+# Off by default; production builds must keep this disabled.
+KEYSTONE_DEBUG_TAMPER_SIM ?= 0
+ifeq ($(KEYSTONE_DEBUG_TAMPER_SIM),1)
+platform-cflags-y += -DKEYSTONE_DEBUG_TAMPER_SIM=1
+endif
