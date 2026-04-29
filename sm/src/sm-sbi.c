@@ -9,6 +9,7 @@
 #include "cpu.h"
 #include "platform-hook.h"
 #include "plugins/plugins.h"
+#include "ctr_rop.h"        /* for KEYSTONE_CTR_ENABLED guard */
 #include <sbi/riscv_asm.h>
 #include <sbi/sbi_console.h>
 
@@ -75,6 +76,17 @@ unsigned long sbi_sm_attest_enclave(uintptr_t report, uintptr_t data, uintptr_t 
   unsigned long ret;
   ret = attest_enclave(report, data, size, cpu_get_enclave_id());
   return ret;
+}
+
+unsigned long sbi_sm_get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
+                                        unsigned long *out_count)
+{
+#ifdef KEYSTONE_CTR_ENABLED
+  return get_ctr_snapshots(dest, dest_size, out_count, cpu_get_enclave_id());
+#else
+  if (out_count) *out_count = 0;
+  return SBI_ERR_SM_NOT_IMPLEMENTED;
+#endif
 }
 
 unsigned long sbi_sm_get_sealing_key(uintptr_t sealing_key, uintptr_t key_ident,

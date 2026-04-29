@@ -9,6 +9,7 @@
 #include "cpu.h"
 #include "platform-hook.h"
 #include "ctr_rop.h"
+#include "ctr_snapshot.h"
 #include <sbi/sbi_string.h>
 #include <sbi/riscv_asm.h>
 #include <sbi/riscv_locks.h>
@@ -683,6 +684,66 @@ err_unlock:
   spin_unlock(&encl_lock);
   return ret;
 }
+
+#ifdef KEYSTONE_CTR_ENABLED
+/* Phase 3-1: copy snapshots from the SM-private ring into an enclave
+ * buffer.  Walks the ring backwards (newest first), skipping uninitialised
+ * slots (mtime==0).  Returns SBI success / error in the return value and
+ * the number of snapshots actually written via *out_count. */
+unsigned long get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
+                                  unsigned long *out_count, enclave_id eid)
+{
+  int valid;
+  uint32_t head;
+  uint32_t count = 0;
+  uintptr_t cursor = dest;
+  uintptr_t remaining = dest_size;
+  unsigned long ret = SBI_ERR_SM_ENCLAVE_SUCCESS;
+
+  if (out_count == NULL)
+    return SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+  *out_count = 0;
+
+  spin_lock(&encl_lock);
+  valid = (ENCLAVE_EXISTS(eid) && enclaves[eid].state >= FRESH);
+  if (!valid) {
+    ret = SBI_ERR_SM_ENCLAVE_NOT_INITIALIZED;
+    goto unlock;
+  }
+
+  head = ctr_snapshot_head();
+  for (uint32_t i = 0; i < CTR_SNAPSHOT_RING_LEN; i++) {
+    uint32_t idx;
+    const struct ctr_snapshot *s;
+
+    if (remaining < sizeof(struct ctr_snapshot))
+      break;
+
+    idx = (head + CTR_SNAPSHOT_RING_LEN - 1u - i) % CTR_SNAPSHOT_RING_LEN;
+    s = ctr_snapshot_get(idx);
+
+    /* Slot never written since boot -- the rest of the ring is also empty
+     * because we always write in increasing head order. */
+    if (s->mtime == 0)
+      break;
+
+    if (copy_from_sm(cursor, (void *)s, sizeof(*s))) {
+      ret = SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+      goto unlock;
+    }
+
+    cursor    += sizeof(*s);
+    remaining -= sizeof(*s);
+    count++;
+  }
+
+  *out_count = count;
+
+unlock:
+  spin_unlock(&encl_lock);
+  return ret;
+}
+#endif /* KEYSTONE_CTR_ENABLED */
 
 unsigned long get_sealing_key(uintptr_t sealing_key, uintptr_t key_ident,
                                  size_t key_ident_size, enclave_id eid)

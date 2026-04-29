@@ -38,4 +38,8 @@ sbi_sm_random(void);
 unsigned long
 sbi_sm_call_plugin(uintptr_t plugin_id, uintptr_t call_id, uintptr_t arg0, uintptr_t arg1);
 
+unsigned long
+sbi_sm_get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
+                          unsigned long *out_count);
+
 #endif
