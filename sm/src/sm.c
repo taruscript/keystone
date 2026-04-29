@@ -161,7 +161,7 @@ void sm_init(bool cold_boot)
   pmp_init();
   pmp_set_keystone(sm_region_id, PMP_NO_PERM);
   pmp_set_keystone(os_region_id, PMP_ALL_PERM);
-  enable_smode_ctr();
+  keystone_ctr_init();
 
   /* Fire platform specific global init */
   if (platform_init_global() != SBI_ERR_SM_ENCLAVE_SUCCESS) {

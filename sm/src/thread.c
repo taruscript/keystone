@@ -52,9 +52,18 @@
 #define SCTRDEPTH_MAX   0x4UL  /* 256 entries */
 #endif
 
-static inline void ctr_enable_smode_access(void)
+/* M-mode owns CTR exclusively.
+ *  - mstateen0[CTR] and mstateen0[SVSLCT] are kept cleared so S-mode
+ *    (Linux) cannot read or write any CTR CSR or indirect entry.
+ *  - U-mode branch recording is enabled from M-mode at the maximum
+ *    buffer depth.  Called once per hart at sm_init.
+ */
+static inline void ctr_init_mmode_owned(void)
 {
-  csr_set(CSR_MSTATEEN0, SMSTATEEN0_CTR | SMSTATEEN0_SVSLCT);
+  csr_clear(CSR_MSTATEEN0, SMSTATEEN0_CTR | SMSTATEEN0_SVSLCT);
+  csr_write(CSR_SCTRDEPTH,  SCTRDEPTH_MAX);
+  csr_write(CSR_SCTRCTL,    CTRCTL_U_ENABLE);
+  csr_write(CSR_SCTRSTATUS, 0);
 }
 
 static void ctr_clear_records(void)
@@ -75,10 +84,10 @@ static void ctr_clear_records(void)
 }
 #endif
 
-void enable_smode_ctr(void)
+void keystone_ctr_init(void)
 {
 #ifdef KEYSTONE_CTR_ENABLED
-  ctr_enable_smode_access();
+  ctr_init_mmode_owned();
 #endif
 }
 
@@ -156,11 +165,13 @@ thread){
   LOCAL_SWAP_CSR(satp);
 
 #ifdef KEYSTONE_CTR_ENABLED
-  enable_smode_ctr();
-  LOCAL_SWAP_CSR_AS(siselect, CSR_SISELECT);
-  LOCAL_SWAP_CSR_AS(sctrctl, CSR_SCTRCTL);
-  LOCAL_SWAP_CSR_AS(sctrdepth, CSR_SCTRDEPTH);
-  LOCAL_SWAP_CSR_AS(sctrstatus, CSR_SCTRSTATUS);
+  /* CTR is M-mode owned; no per-hart re-init or per-thread CSR swap.
+   * sctrctl / sctrdepth / sctrstatus are configured once at sm_init
+   * by keystone_ctr_init() and never written from S-mode.
+   * The records are still cleared on enclave context switch so the
+   * existing enclave-self-attestation flow (sm_ctr_rop_analyze) sees
+   * only the eapp's own branches.  Phase 2 will replace this with an
+   * M-mode snapshot ring for untrusted-side ROP detection. */
   ctr_clear_records();
 #endif
 
