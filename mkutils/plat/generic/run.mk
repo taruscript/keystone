@@ -10,7 +10,7 @@ QEMU_MEM        ?= 2G
 QEMU_SMP        ?= 4
 
 
-QEMU_CTR_FLAGS ?= smstateen=true,smcsrind=true,sscsrind=true,smctr=true,ssctr=true,sscofpmf=true
+QEMU_CTR_FLAGS ?= smstateen=true,smcsrind=true,sscsrind=true,smctr=true,ssctr=true,sscofpmf=true,sstc=false
 QEMU_USE_BOOTROM ?= 1
 
 QEMU_MACHINE := virt
