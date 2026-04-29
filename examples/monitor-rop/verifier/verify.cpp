@@ -56,18 +56,35 @@ static int interpret_monitor(Report& report) {
   printf("Snapshot mtime : %lu\n", (unsigned long)mr->mtime);
   printf("Snapshot satp  : 0x%016lx\n", (unsigned long)mr->satp);
   printf("CTR depth      : %u\n", mr->depth);
+  printf("WRPTR (HW)     : %u\n", mr->snapshot_wrptr);
   printf("Alert flags    : 0x%08x", mr->alert_flags);
   if (mr->alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf("  ← MSTATEEN drift");
   if (mr->alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf("  ← SCTRCTL drift");
   if (mr->alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf("  ← SCTRDEPTH drift");
-  if (mr->alert_flags & CTR_ALERT_ROP_LIKELY)      printf("  ← ROP_LIKELY (auto)");
   printf("\n");
-  printf("ret / call     : %u / %u\n", mr->ret_count, mr->call_count);
+  printf("ret / call     : %u / %u  (informational, not used for verdict)\n",
+         mr->ret_count, mr->call_count);
   printf("short gadgets  : %u\n",  mr->gadget_count);
   printf("evidence count : %u (of MAX_ROP_ENTRIES=%u)\n",
          mr->entry_count, MAX_ROP_ENTRIES);
+  {
+    int hash_zero = 1;
+    for (int i = 0; i < 32; i++) {
+      if (mr->expected_binary_hash[i] != 0) { hash_zero = 0; break; }
+    }
+    printf("Binary hash    : ");
+    if (hash_zero) {
+      printf("(zero — host did not supply binary measurement)\n");
+    } else {
+      for (int i = 0; i < 32; i++) printf("%02x", mr->expected_binary_hash[i]);
+      printf("\n");
+    }
+  }
   printf("verdict        : %u (%s)\n", mr->verdict,
-         mr->verdict == MONITOR_VERDICT_ROP ? "ROP" : "normal");
+         mr->verdict == MONITOR_VERDICT_ROP     ? "ROP"
+       : mr->verdict == MONITOR_VERDICT_NORMAL  ? "normal"
+       : mr->verdict == MONITOR_VERDICT_UNKNOWN ? "UNKNOWN — pending CFG check"
+       : "?");
 
   if (mr->entry_count > 0) {
     uint32_t show = mr->entry_count < (uint32_t)MAX_ROP_ENTRIES
@@ -147,21 +164,26 @@ int main(int argc, char* argv[]) {
   const auto* mr = static_cast<const struct monitor_report*>(
                        report.getDataSection());
   printf("\n=== Conclusion ===\n");
-  if (mr->verdict == MONITOR_VERDICT_ROP) {
+  if (mr->alert_flags) {
     printf(
-      "RESULT: UNINTENDED USE CONFIRMED\n"
-      "  The monitor enclave detected a ROP-like pattern in the CTR\n"
-      "  snapshot taken from this device's untrusted side at mtime %lu.\n"
-      "  The verdict is signed by the device SM, so it is verifiable\n"
-      "  even if the host kernel is compromised.\n",
-      (unsigned long)mr->mtime);
-  } else if (mr->alert_flags) {
-    printf(
-      "RESULT: INCONCLUSIVE — CTR config drift detected at sample time\n"
+      "RESULT: TAMPER ALERT — CTR config drift detected at sample time\n"
       "  Inspect alert_flags above; the SM observed that mstateen0 /\n"
       "  sctrctl / sctrdepth deviated from the Phase-1 baseline.\n");
+  } else if (mr->verdict == MONITOR_VERDICT_UNKNOWN) {
+    printf(
+      "RESULT: RAW EVIDENCE SIGNED — verdict pending CFG verification\n"
+      "  Phase 4: this build ships the trace + WRPTR + (zeroed for now)\n"
+      "  binary hash to a verifier that will run CFG-based path checking\n"
+      "  against the vendor's control-flow description.  Pass --cfg and\n"
+      "  --binary in Phase 6+ to actually validate the trace.\n");
+  } else if (mr->verdict == MONITOR_VERDICT_ROP) {
+    printf(
+      "RESULT: UNINTENDED USE CONFIRMED (legacy in-enclave heuristic)\n"
+      "  This is a Phase 1-3+D era report.  The enclave's old heuristic\n"
+      "  flagged a ROP-like pattern at mtime %lu.\n",
+      (unsigned long)mr->mtime);
   } else {
-    printf("RESULT: No ROP attack detected at the time of this snapshot.\n");
+    printf("RESULT: No anomaly observed at the time of this snapshot.\n");
   }
 
   return 0;

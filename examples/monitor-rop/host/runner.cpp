@@ -46,13 +46,14 @@ static void print_monitor_report(Report& report) {
   printf("Snapshot mtime : %lu\n", (unsigned long)mr->mtime);
   printf("Snapshot satp  : 0x%016lx\n", (unsigned long)mr->satp);
   printf("CTR depth      : %u\n", mr->depth);
+  printf("WRPTR (HW)     : %u\n", mr->snapshot_wrptr);
   printf("Alert flags    : 0x%08x", mr->alert_flags);
   if (mr->alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf(" [MSTATEEN_DRIFT]");
   if (mr->alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf(" [SCTRCTL_DRIFT]");
   if (mr->alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf(" [SCTRDEPTH_DRIFT]");
-  if (mr->alert_flags & CTR_ALERT_ROP_LIKELY)      printf(" [ROP_LIKELY]");
   printf("\n");
-  printf("ret / call     : %u / %u\n", mr->ret_count, mr->call_count);
+  printf("ret / call     : %u / %u  (informational)\n",
+         mr->ret_count, mr->call_count);
   printf("gadget chains  : %u\n", mr->gadget_count);
   printf("evidence count : %u (of MAX_ROP_ENTRIES=%u)\n",
          mr->entry_count, MAX_ROP_ENTRIES);
@@ -73,10 +74,15 @@ static void print_monitor_report(Report& report) {
     }
   }
 
-  printf("\nVerdict: %s\n",
-         (mr->verdict == MONITOR_VERDICT_ROP)
-           ? "*** ROP ATTACK DETECTED IN UNTRUSTED CTR SNAPSHOT ***"
-           : "normal operation");
+  const char* verdict_label =
+      (mr->verdict == MONITOR_VERDICT_ROP)
+        ? "*** ROP ATTACK DETECTED (legacy heuristic) ***"
+      : (mr->verdict == MONITOR_VERDICT_UNKNOWN)
+        ? "raw evidence signed (verdict pending CFG verification)"
+      : (mr->alert_flags)
+        ? "tamper alert (CTR config drift)"
+        : "no anomaly observed";
+  printf("\nVerdict: %s\n", verdict_label);
 }
 
 int main(int argc, char* argv[]) {

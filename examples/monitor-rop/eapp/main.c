@@ -1,16 +1,22 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /*
- * monitor-rop enclave application (Phase 3-3).
+ * monitor-rop enclave application.
  *
- * Pulls a CTR snapshot from the SM-private ring, runs ROP analysis on the
- * recorded branch entries, builds a struct monitor_report with the verdict,
- * and asks the SM to sign it via attest_enclave().  The signature chain
+ * Pulls a CTR snapshot from the SM-private ring, copies the recorded
+ * branch entries verbatim into a struct monitor_report, and asks the
+ * SM to sign it via attest_enclave().  The signature chain
  * (device_pubkey -> sm_pubkey -> enclave_pubkey) lets a remote verifier
- * check that this verdict was produced by THIS enclave on a Phase-1-locked
- * Keystone box, even if the host kernel is rooted.
+ * check that this evidence was produced by THIS enclave on a
+ * Phase-1-locked Keystone box, even if the host kernel is rooted.
  *
- * The struct intentionally uses MONITOR_REPORT_MAGIC (not ROP_ATTEST_MAGIC)
- * so the SM treats the data as opaque and skips its own ROP analysis.
+ * Phase 4: detection logic was moved out of the eapp.  The report ships
+ * raw evidence + tamper-drift alert bits + WRPTR + binary hash, and the
+ * verdict is fixed at MONITOR_VERDICT_UNKNOWN -- the verifier runs CFG
+ * checking against the vendor-supplied control-flow description and
+ * issues the final judgement.
+ *
+ * The struct uses MONITOR_REPORT_MAGIC (not ROP_ATTEST_MAGIC) so the SM
+ * treats the data as opaque and signs it verbatim.
  */
 #include "app/eapp_utils.h"
 #include "app/syscall.h"
@@ -22,19 +28,19 @@
 
 #define REPORT_BUFSIZE     2048
 
-#define ROP_RETURN_EXCESS   0
-#define ROP_GADGET_THRESH   3
-#define ROP_SHORT_DISTANCE  32
+#define ROP_SHORT_DISTANCE  32  /* informational gadget-distance hint */
 
 /* ~6 KiB; placed in BSS so the eapp's small stack stays untouched. */
 static struct ctr_snapshot snap;
 
-static void analyze(struct monitor_report *out, const struct ctr_snapshot *s) {
+static void build_report(struct monitor_report *out, const struct ctr_snapshot *s) {
   uint32_t ret_n = 0, call_n = 0, gad = 0;
   uint64_t prev_from = 0;
   int      have_prev = 0;
   uint32_t cap = s->depth < MAX_ROP_ENTRIES ? s->depth : MAX_ROP_ENTRIES;
 
+  /* Counts are kept as informational fields only; the verifier ignores
+   * them when running CFG-based checking. */
   for (uint32_t i = 0; i < s->depth; i++) {
     uint32_t t    = s->entries[i].type;
     uint64_t from = s->entries[i].from;
@@ -51,26 +57,22 @@ static void analyze(struct monitor_report *out, const struct ctr_snapshot *s) {
     have_prev = 1;
   }
 
-  /* Capture up to MAX_ROP_ENTRIES of evidence into the signed report.  The
-   * remaining snapshot entries stay in the SM ring for later queries. */
   for (uint32_t i = 0; i < cap; i++)
     out->entries[i] = s->entries[i];
 
-  out->mtime        = s->mtime;
-  out->satp         = s->satp;
-  out->depth        = s->depth;
-  out->alert_flags  = s->alert_flags;
-  out->ret_count    = ret_n;
-  out->call_count   = call_n;
-  out->gadget_count = gad;
-  out->entry_count  = cap;
-  /* ROP if the SM already flagged the snapshot, or the eapp's own
-   * heuristic (excess of returns + gadget chain count) thinks so. */
-  out->verdict =
-    ((s->alert_flags & CTR_ALERT_ROP_LIKELY) ||
-     (ret_n >= 10u && ret_n > call_n + 10u) ||
-     (gad   > (uint32_t)ROP_GADGET_THRESH))
-    ? MONITOR_VERDICT_ROP : MONITOR_VERDICT_NORMAL;
+  out->mtime          = s->mtime;
+  out->satp           = s->satp;
+  out->depth          = s->depth;
+  out->alert_flags    = s->alert_flags;
+  out->ret_count      = ret_n;
+  out->call_count     = call_n;
+  out->gadget_count   = gad;
+  out->entry_count    = cap;
+  out->snapshot_wrptr = s->wrptr;
+  /* expected_binary_hash[] is left zeroed here.  Phase 7 will wire an
+   * OCALL so the host hands the daemon ELF SHA-256 to the eapp; until
+   * then the verifier accepts a zero hash with a warning. */
+  out->verdict        = MONITOR_VERDICT_UNKNOWN;
 }
 
 int main(void) {
@@ -96,11 +98,11 @@ int main(void) {
   for (int i = 0; i < 32; i++) report.nonce[i] = nonce[i];
 
   if (sn_count > 0) {
-    analyze(&report, &snap);
+    build_report(&report, &snap);
   } else {
     /* No data was available -- still sign the report so the verifier sees
      * the empty-ring condition rather than a missing report. */
-    report.verdict = MONITOR_VERDICT_NORMAL;
+    report.verdict = MONITOR_VERDICT_UNKNOWN;
   }
 
   /* ── Step 4: Sign via attest_enclave (magic != ROP_ATTEST_MAGIC ⇒ SM

@@ -44,7 +44,7 @@ run:
 	$(BUILDROOT_BUILDDIR)/host/bin/qemu-system-riscv$(KEYSTONE_BITS) $(QEMU_FLAGS)
 
 # Same as `run` but tees the serial console (kernel + SM sbi_printf
-# output) to /tmp/qemu.log so you can grep "[SM]" / "ROP_LIKELY" later
+# output) to /tmp/qemu.log so you can grep "[SM]" / "[host]" later
 # instead of scrolling the terminal back.  Override the path with
 # QEMU_LOGFILE=...
 QEMU_LOGFILE ?= /tmp/qemu.log

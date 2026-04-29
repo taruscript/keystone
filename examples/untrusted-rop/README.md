@@ -72,7 +72,10 @@ mkdir -p /tmp/mon && rm -rf /tmp/mon/pkg
 
 # 6) 署名付きレポートを確認
 cat /tmp/mon/pkg/report.json | head
-# Verdict: *** ROP ATTACK DETECTED ***
+# Verdict: raw evidence signed (verdict pending CFG verification)
+# Phase 4 以降は SM/eapp は judgement を出さず、verifier 側で CFG 照合する。
+# Phase 6 までの暫定動作として monitor-rop は raw trace + WRPTR を含む
+# 署名済みレポートを返すだけになる。
 ```
 
 ## 既知の限界 / 次の改善
