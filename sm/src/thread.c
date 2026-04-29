@@ -45,6 +45,12 @@
 #ifndef CTR_ENTRIES_LAST
 #define CTR_ENTRIES_LAST 0x2ff
 #endif
+#ifndef CTRCTL_U_ENABLE
+#define CTRCTL_U_ENABLE 0x1UL  /* enable recording in U-mode */
+#endif
+#ifndef SCTRDEPTH_MAX
+#define SCTRDEPTH_MAX   0x4UL  /* 256 entries */
+#endif
 
 static inline void ctr_enable_smode_access(void)
 {
@@ -203,9 +209,12 @@ void clean_smode_csrs(struct thread_state* state){
 
 #ifdef KEYSTONE_CTR_ENABLED
   state->prev_csrs.siselect = 0;
-  state->prev_csrs.sctrctl = 0;
+  /* Enable U-mode branch recording so eapp execution is captured from the
+   * first instruction.  CTRCTL_U_ENABLE=0x1 records user-mode control
+   * transfers; SCTRDEPTH_MAX=4 selects the maximum 256-entry buffer. */
+  state->prev_csrs.sctrctl   = CTRCTL_U_ENABLE;
   state->prev_csrs.sctrstatus = 0;
-  state->prev_csrs.sctrdepth = 0;
+  state->prev_csrs.sctrdepth = SCTRDEPTH_MAX;
 #endif
 
 }

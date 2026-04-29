@@ -8,6 +8,7 @@
 #include "page.h"
 #include "cpu.h"
 #include "platform-hook.h"
+#include "ctr_rop.h"
 #include <sbi/sbi_string.h>
 #include <sbi/riscv_asm.h>
 #include <sbi/riscv_locks.h>
@@ -628,6 +629,28 @@ unsigned long attest_enclave(uintptr_t report_ptr, uintptr_t data, uintptr_t siz
     ret = SBI_ERR_SM_ENCLAVE_NOT_ACCESSIBLE;
     goto err_unlock;
   }
+
+#ifdef KEYSTONE_CTR_ENABLED
+  /*
+   * ROP attestation extension: if the eapp sent a rop_attest_request, read
+   * the CTR hardware buffer (still intact at this point — ctr_clear_records
+   * is only called on stop_enclave context-switch paths, not here), perform
+   * ROP analysis, and overwrite the data section with rop_attest_data before
+   * signing.  The SM signature therefore covers the CTR evidence, allowing
+   * third parties to verify the vendor policy violation claim.
+   */
+  if (size >= (uintptr_t)sizeof(struct rop_attest_request)) {
+    const struct rop_attest_request *rop_req =
+        (const struct rop_attest_request *)report.enclave.data;
+    if (rop_req->magic == ROP_ATTEST_MAGIC) {
+      struct rop_attest_data rop_out;
+      sm_ctr_rop_analyze(&rop_out, rop_req);
+      sbi_memcpy(report.enclave.data, &rop_out, sizeof(rop_out));
+      report.enclave.data_len = sizeof(rop_out);
+      size = sizeof(rop_out); /* signing must cover the full rop_attest_data */
+    }
+  }
+#endif /* KEYSTONE_CTR_ENABLED */
 
   spin_unlock(&encl_lock); // Don't need to wait while signing, which might take some time
 
