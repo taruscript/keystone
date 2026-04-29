@@ -68,6 +68,33 @@ struct ctr_snapshot {
   struct rop_ctr_entry entries[CTR_SNAPSHOT_MAX_ENTRIES];
 };
 
+/* Phase 3-3: monitor-enclave attestation report.  The monitor enclave
+ * pulls a snapshot from the SM ring, runs ROP analysis locally, and asks
+ * attest_enclave to sign the result.  Magic intentionally differs from
+ * ROP_ATTEST_MAGIC so the SM does not run its own analysis on top. */
+#define MONITOR_REPORT_MAGIC   0x544E4F4DUL  /* "MONT" little-endian */
+#define MONITOR_REPORT_VERSION 1U
+
+#define MONITOR_VERDICT_NORMAL 0u
+#define MONITOR_VERDICT_ROP    1u
+
+struct monitor_report {
+  uint32_t magic;        /* MONITOR_REPORT_MAGIC                       */
+  uint32_t version;
+  uint8_t  nonce[32];    /* verifier-supplied nonce, echoed for binding */
+  uint64_t mtime;        /* mtime of the analyzed snapshot              */
+  uint64_t satp;         /* satp of the analyzed snapshot               */
+  uint32_t depth;        /* number of CTR entries in the snapshot       */
+  uint32_t alert_flags;  /* CTR_ALERT_* observed at sample time         */
+  uint32_t ret_count;    /* RETURN entries in the snapshot              */
+  uint32_t call_count;   /* DIRECT_CALL + INDIRECT_CALL entries         */
+  uint32_t gadget_count; /* short-distance returns (gadget heuristic)   */
+  uint32_t verdict;      /* MONITOR_VERDICT_*                           */
+  uint32_t entry_count;  /* number of evidence entries below            */
+  uint32_t reserved;
+  struct rop_ctr_entry entries[MAX_ROP_ENTRIES];
+};
+
 /*
  * Written by SM into report.enclave.data when magic matches.
  * sizeof = 4+4+32+4+4+4+4+4+4 + 30*24 = 64 + 720 = 784 bytes (< 1024).
