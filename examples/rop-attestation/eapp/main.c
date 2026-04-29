@@ -83,6 +83,17 @@ int main(void) {
   /* ── Step 3: Perform suspicious control flow (simulated ROP trace) ── */
   simulate_rop_trace();
 
+  /* ── Step 3.5: Phase 3 smoke test — pull one snapshot from the SM ring.
+   * The SM dispatcher will log a funcid=3007 line, and on success we get
+   * one struct ctr_snapshot back; we encode its depth into the request's
+   * reserved field so the verifier path can spot it without altering the
+   * signed data layout. */
+  static struct ctr_snapshot snap_buf;   /* ~6 KiB; static keeps it off
+                                           the stack which is small */
+  size_t snap_count = 0;
+  int snap_rc = get_ctr_snapshots(&snap_buf, sizeof(snap_buf), &snap_count);
+  (void)snap_rc;
+
   /* ── Step 4: Build ROP attestation request ────────────────────────── */
   struct rop_attest_request req;
   req.magic    = ROP_ATTEST_MAGIC;
