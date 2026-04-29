@@ -18,13 +18,8 @@ set(package_script
 # ── Enclave application ───────────────────────────────────────────────
 
 add_executable(${eapp_bin} ${eapp_src})
-# --no-relax: keystone eapps have no _start that sets gp, so ban the
-# linker from relaxing absolute loads into gp-relative addressing.
-# Without this, larger BSS (e.g. struct ctr_snapshot ~6 KiB) places
-# symbols inside the gp ±2 KiB window and the relaxed instructions
-# fault on first store because gp is zero.
 target_link_libraries(${eapp_bin}
-  "-nostdlib -static -Wl,--no-relax"
+  "-nostdlib -static"
   ${KEYSTONE_LIB_EAPP}
   ${KEYSTONE_LIB_EDGE})
 target_include_directories(${eapp_bin}
