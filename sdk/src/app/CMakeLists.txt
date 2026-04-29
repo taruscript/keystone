@@ -4,6 +4,7 @@ set(CFLAGS      "-Wall -Werror")
 set(LDFLAGS     "-static")
 
 set(SOURCE_FILES
+  crt0.s
   encret.s
   string.c
   syscall.c
