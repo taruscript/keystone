@@ -6,6 +6,11 @@ KEYSTONE_PORT   ?= 9821
 QEMU_DBG_PORT   ?= $(shell echo $$(( $(KEYSTONE_PORT) + 1)) )
 QEMU_DEBUG      := -gdb tcp::$(QEMU_DBG_PORT) -S
 
+# Forwarded so the host can drive the untrusted-rop demo (vuln-server
+# listens on 17777 inside the guest) and any other userspace TCP server
+# we want to exploit from the outside.
+DAEMON_PORT     ?= 17777
+
 QEMU_MEM        ?= 2G
 QEMU_SMP        ?= 4
 
@@ -26,7 +31,7 @@ QEMU_FLAGS := -m $(QEMU_MEM) -smp $(QEMU_SMP) -nographic \
                 -drive file=$(BUILDROOT_BUILDDIR)/images/rootfs.ext2,format=raw,if=none,id=hd0 \
                 -device virtio-blk-device,drive=hd0 \
                 -append "console=ttyS0 ro root=/dev/vda" \
-                -netdev user,id=net0,net=192.168.100.1/24,dhcpstart=192.168.100.128,hostfwd=tcp:127.0.0.1:$(KEYSTONE_PORT)-:22 \
+                -netdev user,id=net0,net=192.168.100.1/24,dhcpstart=192.168.100.128,hostfwd=tcp:127.0.0.1:$(KEYSTONE_PORT)-:22,hostfwd=tcp:127.0.0.1:$(DAEMON_PORT)-:$(DAEMON_PORT) \
                 -device virtio-net-device,netdev=net0 \
                 -device virtio-rng-pci \
 
@@ -37,6 +42,15 @@ endif
 run:
 	$(call log,info,Starting QEMU)
 	$(BUILDROOT_BUILDDIR)/host/bin/qemu-system-riscv$(KEYSTONE_BITS) $(QEMU_FLAGS)
+
+# Same as `run` but tees the serial console (kernel + SM sbi_printf
+# output) to /tmp/qemu.log so you can grep "[SM]" / "ROP_LIKELY" later
+# instead of scrolling the terminal back.  Override the path with
+# QEMU_LOGFILE=...
+QEMU_LOGFILE ?= /tmp/qemu.log
+run-log:
+	$(call log,info,Starting QEMU (logging to $(QEMU_LOGFILE)))
+	$(BUILDROOT_BUILDDIR)/host/bin/qemu-system-riscv$(KEYSTONE_BITS) $(QEMU_FLAGS) 2>&1 | tee $(QEMU_LOGFILE)
 
 debug-connect:
 	$(call log,info,Connecting to QEMU)
