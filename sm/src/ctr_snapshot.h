@@ -19,32 +19,14 @@
 #define _CTR_SNAPSHOT_H_
 
 #include <stdint.h>
-#include "ctr_rop.h"   /* struct rop_ctr_entry, KEYSTONE_CTR_ENABLED */
+#include "ctr_rop.h"          /* KEYSTONE_CTR_ENABLED guard, struct rop_ctr_entry */
+#include "rop_policy.h"       /* shared struct ctr_snapshot, CTR_ALERT_* */
 
 #ifdef KEYSTONE_CTR_ENABLED
 
-/* Each entry is 24 bytes; with depth=256 a single snapshot holds 6 KiB
- * of CTR data plus a small header.  RING_LEN=64 -> ~384 KiB total,
+/* SM-private ring depth.  64 slots * sizeof(ctr_snapshot) ~= 384 KiB,
  * comfortably inside KEYSTONE_SMM_SIZE (2 MiB). */
-#define CTR_SNAPSHOT_MAX_ENTRIES   256
 #define CTR_SNAPSHOT_RING_LEN      64
-
-/* Alert bits set when SM detects that the CTR config drifted from the
- * Phase 1 baseline at sample time.  Carried alongside the trace so the
- * monitor enclave can refuse a clean verdict if the HW was tampered
- * with between samples. */
-#define CTR_ALERT_NONE             0u
-#define CTR_ALERT_MSTATEEN_DRIFT   (1u << 0)  /* mstateen0[CTR|SVSLCT] != 0   */
-#define CTR_ALERT_SCTRCTL_DRIFT    (1u << 1)  /* sctrctl   != CTRCTL_U_ENABLE */
-#define CTR_ALERT_SCTRDEPTH_DRIFT  (1u << 2)  /* sctrdepth != SCTRDEPTH_MAX   */
-
-struct ctr_snapshot {
-  uint64_t mtime;           /* mtime CSR value at capture                  */
-  uint64_t satp;            /* S-mode satp at capture (process identity)   */
-  uint32_t depth;           /* number of valid entries[] below             */
-  uint32_t alert_flags;     /* CTR_ALERT_* bitfield, 0 means HW intact     */
-  struct rop_ctr_entry entries[CTR_SNAPSHOT_MAX_ENTRIES];
-};
 
 /* Capture one CTR snapshot into the next ring slot.  Walks every CTR
  * entry index, skips invalid ones, records satp and mtime, and verifies

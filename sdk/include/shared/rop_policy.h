@@ -50,6 +50,24 @@ struct rop_ctr_entry {
   uint32_t flags;   /* bit 0: mispredicted */
 };
 
+/* Phase 2/3: CTR snapshot ring entry shared between SM, runtime, and eapps. */
+#define CTR_SNAPSHOT_MAX_ENTRIES   256
+
+/* Tamper-detection bits raised by the SM at sample time when CTR config
+ * has drifted from the Phase 1 baseline. */
+#define CTR_ALERT_NONE             0u
+#define CTR_ALERT_MSTATEEN_DRIFT   (1u << 0)
+#define CTR_ALERT_SCTRCTL_DRIFT    (1u << 1)
+#define CTR_ALERT_SCTRDEPTH_DRIFT  (1u << 2)
+
+struct ctr_snapshot {
+  uint64_t mtime;           /* mtime CSR value at capture                  */
+  uint64_t satp;            /* S-mode satp at capture (process identity)   */
+  uint32_t depth;           /* number of valid entries[] below             */
+  uint32_t alert_flags;     /* CTR_ALERT_* bitfield, 0 means HW intact     */
+  struct rop_ctr_entry entries[CTR_SNAPSHOT_MAX_ENTRIES];
+};
+
 /*
  * Written by SM into report.enclave.data when magic matches.
  * sizeof = 4+4+32+4+4+4+4+4+4 + 30*24 = 64 + 720 = 784 bytes (< 1024).

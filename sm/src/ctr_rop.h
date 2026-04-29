@@ -23,53 +23,10 @@
 #define KEYSTONE_CTR_ENABLED 1
 #endif
 
-/* Shared policy constants and struct definitions (same as SDK header) */
-#define ROP_ATTEST_MAGIC    0x52505052UL
-#define ROP_REPORT_VERSION  1U
-#define ROP_DETECTED_FLAG   (1U << 0)
-#define ROP_CTR_EMPTY_FLAG  (1U << 1)
-#define MAX_ROP_ENTRIES     30
-
-#define CTR_TYPE_NONE              0
-#define CTR_TYPE_EXCEPTION         1
-#define CTR_TYPE_INTERRUPT         2
-#define CTR_TYPE_TRAP_RET          3
-#define CTR_TYPE_NONTAKEN_BRANCH   4
-#define CTR_TYPE_TAKEN_BRANCH      5
-#define CTR_TYPE_INDIRECT_CALL     8
-#define CTR_TYPE_DIRECT_CALL       9
-#define CTR_TYPE_INDIRECT_JUMP    10
-#define CTR_TYPE_DIRECT_JUMP      11
-#define CTR_TYPE_CO_ROUTINE_SWAP  12
-#define CTR_TYPE_RETURN           13
-#define CTR_TYPE_OTHER_IND_JUMP   14
-#define CTR_TYPE_OTHER_DIR_JUMP   15
-
-struct rop_ctr_entry {
-  uint64_t from;
-  uint64_t to;
-  uint32_t type;
-  uint32_t flags;
-};
-
-struct rop_attest_data {
-  uint32_t magic;
-  uint32_t version;
-  uint8_t  nonce[32];
-  uint32_t flags;
-  uint32_t ret_count;
-  uint32_t call_count;
-  uint32_t gadget_count;
-  uint32_t entry_count;
-  uint32_t reserved;
-  struct rop_ctr_entry entries[MAX_ROP_ENTRIES];
-};
-
-struct rop_attest_request {
-  uint32_t magic;
-  uint32_t reserved;
-  uint8_t  nonce[32];
-};
+/* Shared policy constants and struct definitions live in the SDK header.
+ * Including it here keeps SM, runtime, and eapps using the same wire
+ * format and avoids accidental ABI drift between mirrored copies. */
+#include "rop_policy.h"
 
 #ifdef KEYSTONE_CTR_ENABLED
 /* CSR numbers for Ssctr / Sscsrind (from RISC-V Ssctr 1.0 spec) */
