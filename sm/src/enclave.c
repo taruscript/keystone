@@ -714,11 +714,13 @@ unsigned long get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
   head = ctr_snapshot_head();
 
   /* The trap-entry hook fills the rotating ring at multi-kHz, so any
-   * single ROP_LIKELY/drift snapshot in s_ring is overwritten in well
-   * under a second -- faster than any sensible host-side orchestration
-   * can drive monitor-rop to come fetch it.  The SM therefore copies
-   * each alert-bearing snapshot into a separate preserved buffer at
-   * detection time; we hand that out first regardless of ring state. */
+   * single tamper-drift snapshot in s_ring is overwritten in well under
+   * a second -- faster than any sensible host-side orchestration can
+   * drive monitor-rop to come fetch it.  The SM therefore copies each
+   * alert-bearing snapshot into a separate preserved buffer at detection
+   * time; we hand that out first regardless of ring state.  (Phase 1-3+D
+   * also preserved ROP_LIKELY heuristic hits here; that path was removed
+   * in Phase 4 when ROP detection moved to the verifier.) */
   const struct ctr_snapshot *preserved = ctr_snapshot_get_preserved_alert();
   if (preserved && remaining >= sizeof(struct ctr_snapshot)) {
     if (copy_from_sm(cursor, (void *)preserved, sizeof(*preserved))) {

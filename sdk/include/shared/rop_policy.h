@@ -54,21 +54,25 @@ struct rop_ctr_entry {
 #define CTR_SNAPSHOT_MAX_ENTRIES   256
 
 /* Tamper-detection bits raised by the SM at sample time when CTR config
- * has drifted from the Phase 1 baseline. */
+ * has drifted from the Phase 1 baseline.  Phase 4 onward: SM no longer
+ * computes ROP_LIKELY -- detection is delegated to the verifier's CFG
+ * checker.  The bit is kept reserved for layout stability. */
 #define CTR_ALERT_NONE             0u
 #define CTR_ALERT_MSTATEEN_DRIFT   (1u << 0)
 #define CTR_ALERT_SCTRCTL_DRIFT    (1u << 1)
 #define CTR_ALERT_SCTRDEPTH_DRIFT  (1u << 2)
-/* Heuristic auto-flag: ret_count >> call_count in this snapshot --
- * the SM raises this whenever a sample's branch trace looks like
- * a ROP gadget chain (many RETURNs with no matching CALLs). */
-#define CTR_ALERT_ROP_LIKELY       (1u << 3)
+/* (1u << 3) was CTR_ALERT_ROP_LIKELY in Phase 1-3+D; retired in Phase 4
+ * when the heuristic moved out of the SM.  Reserved to keep on-wire
+ * compatibility with older verifier builds that read this position. */
+#define CTR_ALERT_RESERVED_3       (1u << 3)
 
 struct ctr_snapshot {
   uint64_t mtime;           /* mtime CSR value at capture                  */
   uint64_t satp;            /* S-mode satp at capture (process identity)   */
   uint32_t depth;           /* number of valid entries[] below             */
   uint32_t alert_flags;     /* CTR_ALERT_* bitfield, 0 means HW intact     */
+  uint32_t wrptr;           /* sctrstatus.WRPTR at capture (HW write head) */
+  uint32_t reserved;        /* keep struct 8-byte aligned                  */
   struct rop_ctr_entry entries[CTR_SNAPSHOT_MAX_ENTRIES];
 };
 
@@ -79,8 +83,12 @@ struct ctr_snapshot {
 #define MONITOR_REPORT_MAGIC   0x544E4F4DUL  /* "MONT" little-endian */
 #define MONITOR_REPORT_VERSION 1U
 
-#define MONITOR_VERDICT_NORMAL 0u
-#define MONITOR_VERDICT_ROP    1u
+#define MONITOR_VERDICT_NORMAL  0u
+#define MONITOR_VERDICT_ROP     1u
+/* Phase 4 onward: SM/eapp do not compute a verdict.  The verifier
+ * runs CFG-based path checking and produces the final judgement, so
+ * the report carries UNKNOWN to signal "raw evidence, please verify". */
+#define MONITOR_VERDICT_UNKNOWN 2u
 
 struct monitor_report {
   uint32_t magic;        /* MONITOR_REPORT_MAGIC                       */
@@ -92,10 +100,15 @@ struct monitor_report {
   uint32_t alert_flags;  /* CTR_ALERT_* observed at sample time         */
   uint32_t ret_count;    /* RETURN entries in the snapshot              */
   uint32_t call_count;   /* DIRECT_CALL + INDIRECT_CALL entries         */
-  uint32_t gadget_count; /* short-distance returns (gadget heuristic)   */
+  uint32_t gadget_count; /* short-distance returns (informational)      */
   uint32_t verdict;      /* MONITOR_VERDICT_*                           */
   uint32_t entry_count;  /* number of evidence entries below            */
-  uint32_t reserved;
+  uint32_t snapshot_wrptr; /* HW WRPTR at sample time, for time reorder  */
+  /* Phase 4: SHA-256 of the daemon binary the verifier should hold.
+   * Filled by the eapp from a host-supplied OCALL once Phase 7 wires
+   * that up; until then it is left zeroed -- legacy verifiers ignore
+   * trailing bytes outside the bounded fields. */
+  uint8_t  expected_binary_hash[32];
   struct rop_ctr_entry entries[MAX_ROP_ENTRIES];
 };
 

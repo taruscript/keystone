@@ -6,7 +6,6 @@
 #include <sbi/riscv_asm.h>
 #include <sbi/sbi_string.h>
 #include <sbi/sbi_timer.h>
-#include <sbi/sbi_console.h>
 
 /* Phase 1 keeps S-mode out of CTR via these mstateen0 bits.  The mask
  * mirrors the constants used in thread.c's keystone_ctr_init(). */
@@ -34,11 +33,11 @@ static struct ctr_snapshot s_ring[CTR_SNAPSHOT_RING_LEN];
 static uint32_t            s_head;
 static uint32_t            s_last_alert = CTR_SNAPSHOT_NO_ALERT;
 
-/* Preserved-alert evidence buffer.  When the SM's auto-detect (ROP_LIKELY,
- * tamper drift, etc.) trips on a snapshot we COPY that slot here, so the
- * monitor enclave can fetch it later even after the rotating ring has
- * overwritten the original slot many times -- which is the common case
- * because the trap-entry hook drives kHz-level snapshot turnover.
+/* Preserved-alert evidence buffer.  When tamper-drift detection trips on
+ * a snapshot we COPY that slot here, so the monitor enclave can fetch it
+ * later even after the rotating ring has overwritten the original slot
+ * many times -- which is the common case because the trap-entry hook
+ * drives kHz-level snapshot turnover.
  *
  * The buffer holds the most recent alert-bearing snapshot.  Newer alerts
  * overwrite older ones; consumers see the latest evidence. */
@@ -101,6 +100,10 @@ void ctr_snapshot_take(void)
   slot->mtime       = sbi_timer_value();
   slot->satp        = csr_read(CSR_SATP);
   slot->alert_flags = snapshot_check_baseline();
+  /* WRPTR snapshot must come before we reset SCTRSTATUS below.
+   * The verifier needs this to reorder entries[] into time order
+   * (CTR is a HW ring, so storage index != arrival order). */
+  slot->wrptr       = (uint32_t)(csr_read(CSR_SCTRSTATUS) & SCTRSTATUS_WRPTR_MASK);
 
   for (i = 0; i < CTR_SNAPSHOT_MAX_ENTRIES; i++) {
     if (snapshot_read_entry(i, &slot->entries[depth])) {
@@ -110,60 +113,10 @@ void ctr_snapshot_take(void)
   }
   slot->depth = depth;
 
-  /* Heuristic: detect ROP gadget *chains*, not just ret/call ratio.
-   * Real ROP fires many RETURN entries whose source addresses cluster
-   * tightly (gadgets are tens of bytes apart, often the same `ret`
-   * instruction reused), which is far more distinctive than mere
-   * imbalance -- normal Linux activity easily produces ret > call
-   * (tail calls, deep returns), so the ratio alone false-positives
-   * heavily.
-   *
-   * Walk the captured entries (storage order = HW write order modulo
-   * one ring wrap) and count adjacent RETURNs whose source PCs are
-   * within ROP_NEAR_BYTES of each other.  Reset the run on any
-   * CALL.  A run of NEAR_RET_RUN or more is treated as ROP. */
-  {
-    enum { ROP_NEAR_BYTES = 64u, NEAR_RET_RUN = 5u };
-    uint32_t r = 0, c = 0;
-    uint32_t near_run = 0, max_near_run = 0;
-    uint64_t prev_from = 0;
-    int      have_prev_ret = 0;
-
-    for (uint32_t k = 0; k < depth; k++) {
-      uint32_t t    = slot->entries[k].type;
-      uint64_t from = slot->entries[k].from;
-      if (t == CTR_TYPE_RETURN) {
-        r++;
-        if (have_prev_ret) {
-          uint64_t delta = (from >= prev_from) ? (from - prev_from)
-                                                : (prev_from - from);
-          if (delta < (uint64_t)ROP_NEAR_BYTES) {
-            near_run++;
-            if (near_run > max_near_run) max_near_run = near_run;
-          } else {
-            near_run = 1;     /* start a new run from this RETURN */
-          }
-        } else {
-          near_run = 1;
-        }
-        prev_from = from;
-        have_prev_ret = 1;
-      } else if (t == CTR_TYPE_DIRECT_CALL || t == CTR_TYPE_INDIRECT_CALL) {
-        c++;
-        near_run = 0;
-        have_prev_ret = 0;
-      }
-    }
-
-    if (max_near_run >= (uint32_t)NEAR_RET_RUN)
-      slot->alert_flags |= CTR_ALERT_ROP_LIKELY;
-
-    if (slot->alert_flags & CTR_ALERT_ROP_LIKELY) {
-      sbi_printf("[SM] ROP_LIKELY: near_run=%u ret=%u call=%u depth=%u satp=0x%lx slot=%u\n",
-                 max_near_run, r, c, depth,
-                 (unsigned long)slot->satp, s_head);
-    }
-  }
+  /* Phase 4: heuristic ROP detection (near_run >= 5 RETURNs from
+   * tight source PCs) was removed.  Detection is now the verifier's
+   * job -- it walks the trace against vendor-supplied CFG.  The SM's
+   * remaining alert_flags surface only HW tampering of CTR config. */
 
   /* Reset CTRSTATUS so the next sample window starts at index 0.  We
    * don't wipe entry storage -- the HW will overwrite from the head on

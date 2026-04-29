@@ -64,6 +64,8 @@
 #define CTRTARGET_MISP     0x1UL   /* bit 0 of SIREG2: branch mispredicted */
 #define CTRDATA_TYPE_MASK  0xFUL   /* bits [3:0] of SIREG3 */
 #define SCTRDEPTH_MASK     0x7UL   /* bits [2:0] of SCTRDEPTH */
+/* sctrstatus.WRPTR width for our 256-entry depth setting: log2(256)=8 */
+#define SCTRSTATUS_WRPTR_MASK  0xFFUL
 
 /*
  * Read CTR entries, perform ROP analysis, and fill *out.
