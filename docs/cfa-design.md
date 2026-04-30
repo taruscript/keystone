@@ -599,6 +599,8 @@ C++ + libelf で本格化するなら +3〜5 日。研究デモは Python 版で
 
 ## 11. 関連ドキュメント
 
+- **Ssctr 前提知識**: [`ssctr-primer.md`](./ssctr-primer.md) — CSR 群、SISELECT/SIREG indirect access、WRPTR、分岐 type 16 種、Smstateen 連携を本書を読む前の background として
+- システム全体の俯瞰: [`system-overview.md`](./system-overview.md) — Phase 1〜9 後のスナップショット
 - 前段: [`untrusted-rop-design.md`](./untrusted-rop-design.md) — Phase 1〜3 + C + D の設計
 - 過去の CFA 設計(削除済): `keystone-before/docs/cfa-*.md` — ソフト計装ベースの旧設計、性能不足で破棄。本プランは CTR を data source に置くことで性能問題を回避する
 - 関連研究系列: C-FLAT, LO-FAT, ScaRR, BLAST, ATRIUM, TRACES — HW-assisted CFA の流れ。本研究は **mstateen0 による HW-enforced CTR isolation** が独自の貢献

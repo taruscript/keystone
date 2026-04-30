@@ -9,7 +9,9 @@
 
 RISC-V Keystone enclave 上で、**untrusted Linux 側で動く daemon の
 ROP 攻撃を Hardware CTR (Ssctr) と Enclave attestation の組み合わせで
-リモート検知する** 仕組みを構築している。コンポーネントとデータフロー:
+リモート検知する** 仕組みを構築している。Ssctr 拡張そのものに馴染みが
+ない場合は先に [`ssctr-primer.md`](./ssctr-primer.md) を読むと、
+以下の段の CSR 名や WRPTR 等の用語が腹落ちする。コンポーネントとデータフロー:
 
 1. Security Monitor (M-mode) が HW CTR を専有(`mstateen0[CTR]=0`)
    し、kernel-rooted attacker でも CTR 監視を無効化できないようにする
@@ -404,6 +406,8 @@ struct binary_info {
 
 ## 8. 関連ドキュメント
 
+- **Ssctr の前提知識**: [`ssctr-primer.md`](./ssctr-primer.md)
+  (CSR 群、entry の読み方、WRPTR、Smstateen 連携、分岐 type 16 種)
 - 設計の歴史と詳細: [`cfa-design.md`](./cfa-design.md)
 - Phase 1〜3 + C + D の前史: [`untrusted-rop-design.md`](./untrusted-rop-design.md)
 - demo 単体の使い方: [`../examples/untrusted-rop/README.md`](../examples/untrusted-rop/README.md)
