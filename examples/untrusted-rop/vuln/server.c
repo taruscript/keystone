@@ -40,15 +40,24 @@ void rop_step(void) {
 }
 
 /* End of the chain: a visible side-effect so we know the exploit
- * actually ran, then sleep so the process stays alive long enough for
- * the monitor enclave to be invoked while CTR still holds the gadget
- * trace. */
+ * actually ran, then keep the process burning U-mode + tripping
+ * syscalls so its satp continues to land in fresh SM-ring snapshots.
+ *
+ * Why not pause()?  pause() blocks in the kernel and the daemon
+ * generates no further U-mode traps, so its satp gets evicted from
+ * the SM ring within ~250ms (the ring rotates at multi-kHz from
+ * timer/IPI traps).  Phase 8 wires the host's pid->satp resolution
+ * through to a SM-side filter, but a satp the SM cannot see in any
+ * ring slot is no use.  Sustaining a tight busy loop with frequent
+ * syscalls keeps a daemon-tagged snapshot continuously available. */
 __attribute__((noinline, noreturn))
 void win(void) {
     write(1, "*** ROP REACHED win() ***\n", 27);
-    /* keep the process alive so its CTR is not immediately recycled */
-    for (;;) pause();
-    _exit(0);
+    volatile unsigned long x = 0;
+    for (;;) {
+        for (int i = 0; i < 100000; i++) x++;
+        (void)getpid();   /* triggers a trap; SM samples CTR */
+    }
 }
 
 __attribute__((noinline))

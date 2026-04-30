@@ -24,7 +24,12 @@
 
 extern "C" {
 #include "common/sha3.h"
+#include "shared/keystone_user.h"
 }
+
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
 
 static void print_monitor_report(Report& report) {
   const void* data  = report.getDataSection();
@@ -106,6 +111,7 @@ int main(int argc, char* argv[]) {
   const char* daemon_bin      = nullptr;
   uint64_t    text_base       = 0;
   uint64_t    text_size       = 0;
+  long        daemon_pid      = 0;     /* Phase 8: resolved to satp */
 
   for (int i = 4; i < argc; i++) {
     if (strcmp(argv[i], "--sm-bin") == 0 && i + 1 < argc)
@@ -118,6 +124,8 @@ int main(int argc, char* argv[]) {
       text_base = strtoull(argv[++i], nullptr, 0);
     else if (strcmp(argv[i], "--text-size") == 0 && i + 1 < argc)
       text_size = strtoull(argv[++i], nullptr, 0);
+    else if (strcmp(argv[i], "--daemon-pid") == 0 && i + 1 < argc)
+      daemon_pid = strtol(argv[++i], nullptr, 0);
   }
 
   /* Generate a random 32-byte nonce */
@@ -130,22 +138,44 @@ int main(int argc, char* argv[]) {
   Keystone::Params params;
   MonitorHost host(eapp_file, rt_file, ld_file, params, std::string(nonce_str));
 
-  /* Phase 7: if the orchestration script gave us a daemon binary plus
-   * its .text bounds, hash the file and hand the bundle to the eapp via
-   * OCALL_GET_BINARY_INFO. */
+  /* Phase 7+8: if the orchestration script gave us a daemon binary
+   * plus its .text bounds, hash the file and hand the bundle to the
+   * eapp via OCALL_GET_BINARY_INFO.  When --daemon-pid is also passed,
+   * resolve it to a Linux satp through the keystone-driver ioctl so
+   * the SM can pin the snapshot search to that exact page table. */
   if (daemon_bin && text_size != 0) {
     std::ifstream bf(daemon_bin, std::ios::binary);
     if (!bf) { perror(daemon_bin); return 1; }
     std::vector<uint8_t> bytes(
         (std::istreambuf_iterator<char>(bf)),
          std::istreambuf_iterator<char>());
-    struct binary_info bi;
+    struct binary_info bi{};
     sha3((void*)bytes.data(), bytes.size(), bi.sha3_256, 32);
-    bi.text_base = text_base;
-    bi.text_size = text_size;
+    bi.text_base   = text_base;
+    bi.text_size   = text_size;
+    bi.target_satp = 0;
+
+    if (daemon_pid > 0) {
+      int fd = open("/dev/keystone_enclave", O_RDWR);
+      if (fd < 0) {
+        perror("/dev/keystone_enclave");
+      } else {
+        struct keystone_ioctl_get_proc_satp arg{};
+        arg.pid = (uint32_t)daemon_pid;
+        if (ioctl(fd, KEYSTONE_IOC_GET_PROC_SATP, &arg) != 0) {
+          perror("KEYSTONE_IOC_GET_PROC_SATP");
+        } else {
+          bi.target_satp = arg.satp;
+        }
+        close(fd);
+      }
+    }
+
     host.set_binary_info(bi);
-    printf("[host] daemon binary hashed (SHA3-256) text=[0x%lx, +0x%lx)\n",
-           (unsigned long)text_base, (unsigned long)text_size);
+    printf("[host] daemon binary hashed (SHA3-256) text=[0x%lx, +0x%lx)"
+           " satp=0x%lx (pid=%ld)\n",
+           (unsigned long)text_base, (unsigned long)text_size,
+           (unsigned long)bi.target_satp, daemon_pid);
   }
 
   Report report = host.run();

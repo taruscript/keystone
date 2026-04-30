@@ -98,7 +98,8 @@ int main(void) {
     get_ctr_snapshot_by_range(&snap, sizeof(snap),
                                 (uintptr_t)bi.text_base,
                                 (uintptr_t)(bi.text_base + bi.text_size),
-                                &found);
+                                &found,
+                                (uintptr_t)bi.target_satp);
     if (found) sn_count = 1;
   }
   /* Fallback: when no binary info was supplied OR no daemon-side

@@ -81,7 +81,13 @@ python3 "$SCRIPT_DIR/exploit.py" 127.0.0.1 "$DAEMON_PORT" "$ROP_STEP" "$WIN" || 
 echo "[host] 4. dumping daemon stdout/stderr (proves whether win() ran)"
 SSH 'echo "--- daemon.err ---" && cat /tmp/rop/pkg/daemon.err 2>/dev/null;
      echo "--- daemon.out ---" && cat /tmp/rop/pkg/daemon.out 2>/dev/null;
-     echo "--- ps ---" && ps | grep vuln-server | grep -v grep || true'
+     echo "--- ps ---" && ps | grep vuln-server | grep -v grep || true' \
+     | tee /tmp/untrusted-rop-daemon.ps
+
+# Phase 8: pull the daemon's PID out of the ps line so we can resolve
+# its satp via the new keystone-driver ioctl.
+DAEMON_PID=$(awk '/vuln-server/ && !/awk/ {print $1; exit}' /tmp/untrusted-rop-daemon.ps)
+echo "[host]   daemon pid=${DAEMON_PID:-?}"
 
 echo "[host] 5. extracting monitor-rop in guest (without auto-running its package script)"
 SSH '
@@ -105,7 +111,8 @@ echo "[host] 5c. running monitor-rop with binary info (eapp can now filter the S
 SSH "cd /tmp/mon/pkg && ./monitor-runner monitor-eapp eyrie-rt loader.bin \
         --sm-bin fw_jump.bin --out report.json \
         --daemon-binary /tmp/rop/pkg/vuln-server \
-        --text-base $TEXT_BASE --text-size $TEXT_SIZE" | tee /tmp/untrusted-rop-monitor.out
+        --text-base $TEXT_BASE --text-size $TEXT_SIZE \
+        --daemon-pid ${DAEMON_PID:-0}" | tee /tmp/untrusted-rop-monitor.out
 
 echo "[host] 6. CFG-based third-party verification"
 SSH "cd /tmp/mon/pkg && ./monitor-verify report.json \

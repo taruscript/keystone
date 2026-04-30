@@ -151,6 +151,11 @@ struct binary_info {
   uint8_t  sha3_256[32];
   uint64_t text_base;
   uint64_t text_size;
+  /* Phase 8: Linux satp value of the target process, resolved from its
+   * pid via KEYSTONE_IOC_GET_PROC_SATP.  When non-zero the eapp asks
+   * the SM to pin to this exact page table; when zero the SM falls
+   * back to the Phase 7 heuristic filter. */
+  uint64_t target_satp;
 };
 
 #ifdef __cplusplus
