@@ -12,7 +12,7 @@ Output schema (see docs/cfa-design.md §4.2):
 
   {
     "binary_path":       str,
-    "binary_hash_sha256": hex,
+    "binary_hash_sha3_256": hex,
     "text_base":         hex,
     "text_size":         hex,
     "branches": {
@@ -402,7 +402,10 @@ def main() -> int:
 
     with open(args.elf, "rb") as f:
         binary = f.read()
-    sha = hashlib.sha256(binary).hexdigest()
+    # SHA3-256 matches the rest of Keystone's crypto stack (the SM and the
+    # verifier already pull in sha3 via sdk/src/common/sha3.c) so we don't
+    # need to add a SHA-2 implementation just for binary measurement.
+    sha = hashlib.sha3_256(binary).hexdigest()
 
     disasm = subprocess.run(
         [objdump, "-d", args.elf],
@@ -440,8 +443,8 @@ def main() -> int:
             entry["possible_targets"] = pool
 
     out = {
-        "binary_path":         args.elf,
-        "binary_hash_sha256":  sha,
+        "binary_path":           args.elf,
+        "binary_hash_sha3_256":  sha,
         "text_base":           _hex(text_vma),
         "text_size":           _hex(text_size),
         "branches":            branches,

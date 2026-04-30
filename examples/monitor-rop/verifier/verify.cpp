@@ -4,9 +4,13 @@
  *
  * Usage:
  *   monitor-verify <report.json> [<dev-pubkey-hex>]
+ *                                [--cfg <cfg.json>]
+ *                                [--binary <elf>]
  *
- * Verifies the Ed25519 signature chain, then parses the monitor_report
- * struct from the signed data section and prints the verdict.
+ * Verifies the Ed25519 signature chain, prints the parsed monitor
+ * evidence, and -- when both --cfg and --binary are supplied -- runs
+ * CFG-based path checking against the vendor's control-flow description
+ * (Phase 6 of the CFA migration).
  */
 #include <cstdio>
 #include <cstdlib>
@@ -20,6 +24,8 @@
 #include "verifier/Report.hpp"
 #include "verifier/test_dev_key.h"
 #include "shared/rop_policy.h"
+
+#include "cfg_check.hpp"
 
 static std::vector<uint8_t> hex_to_bytes(const std::string& hex) {
   std::vector<uint8_t> out;
@@ -111,13 +117,36 @@ int main(int argc, char* argv[]) {
   if (argc < 2) {
     fprintf(stderr,
             "Usage: %s <report.json> [<dev-pubkey-hex>]\n"
+            "       %*s [--cfg <cfg.json>] [--binary <elf>]\n"
             "       <dev-pubkey-hex> defaults to the test device key.\n",
-            argv[0]);
+            argv[0], (int)strlen(argv[0]), "");
     return 1;
   }
 
-  std::ifstream f(argv[1]);
-  if (!f) { perror(argv[1]); return 1; }
+  const char* report_path = argv[1];
+  const char* cfg_path    = nullptr;
+  const char* binary_path = nullptr;
+  std::string dev_pubkey_hex;
+
+  /* Positional arg #2 (if present and not a flag) is the dev pubkey. */
+  int i = 2;
+  if (i < argc && argv[i][0] != '-') {
+    dev_pubkey_hex = argv[i];
+    i++;
+  }
+  for (; i < argc; i++) {
+    if (std::strcmp(argv[i], "--cfg") == 0 && i + 1 < argc) {
+      cfg_path = argv[++i];
+    } else if (std::strcmp(argv[i], "--binary") == 0 && i + 1 < argc) {
+      binary_path = argv[++i];
+    } else {
+      fprintf(stderr, "unrecognised argument: %s\n", argv[i]);
+      return 1;
+    }
+  }
+
+  std::ifstream f(report_path);
+  if (!f) { perror(report_path); return 1; }
   std::string json((std::istreambuf_iterator<char>(f)),
                     std::istreambuf_iterator<char>());
 
@@ -126,8 +155,8 @@ int main(int argc, char* argv[]) {
 
   const byte* dev_pubkey = _sanctum_dev_public_key;
   std::vector<uint8_t> custom_key;
-  if (argc >= 3) {
-    custom_key = hex_to_bytes(argv[2]);
+  if (!dev_pubkey_hex.empty()) {
+    custom_key = hex_to_bytes(dev_pubkey_hex);
     if (custom_key.size() != PUBLIC_KEY_SIZE) {
       fprintf(stderr, "dev-pubkey must be %d bytes (%d hex chars)\n",
               PUBLIC_KEY_SIZE, PUBLIC_KEY_SIZE * 2);
@@ -163,19 +192,78 @@ int main(int argc, char* argv[]) {
 
   const auto* mr = static_cast<const struct monitor_report*>(
                        report.getDataSection());
+
+  /* ── CFG verification (Phase 6) ─────────────────────────────────────
+   * Only fires when the caller supplied both --cfg and --binary; without
+   * either we fall through to the Phase-4 display-only behaviour. */
+  bool cfg_run    = false;
+  bool cfg_passed = false;
+  if (cfg_path && binary_path) {
+    Cfg cfg;
+    std::string cfg_err;
+    if (!load_cfg(cfg_path, cfg, cfg_err)) {
+      fprintf(stderr, "[!] failed to load CFG: %s\n", cfg_err.c_str());
+      return 3;
+    }
+    std::ifstream bf(binary_path, std::ios::binary);
+    if (!bf) { perror(binary_path); return 1; }
+    std::vector<uint8_t> binary(
+        (std::istreambuf_iterator<char>(bf)),
+         std::istreambuf_iterator<char>());
+
+    auto res = check_trace(*mr, cfg, binary);
+    cfg_run = true;
+    cfg_passed = res.valid;
+
+    printf("\n=== CFA Verification ===\n");
+    printf("Binary measurement (SHA3-256) : %s\n",
+           res.binary_hash_status.c_str());
+    printf("Trace entries checked         : %u\n", res.entries_checked);
+    printf("Trace entries skipped (out of .text): %u\n", res.entries_skipped);
+    printf("Violations                    : %zu\n", res.violations.size());
+
+    if (!res.violations.empty()) {
+      printf("\n  Detail (first 16 of %zu):\n", res.violations.size());
+      size_t cap = res.violations.size() < 16 ? res.violations.size() : 16;
+      for (size_t i = 0; i < cap; i++) {
+        printf("    [%2u] %s\n",
+               res.violations[i].entry_idx,
+               res.violations[i].detail.c_str());
+      }
+    }
+  } else if (!cfg_path && !binary_path) {
+    /* fine -- legacy display mode */
+  } else {
+    fprintf(stderr,
+        "[!] --cfg and --binary must be passed together (got only one).\n");
+    return 1;
+  }
+
   printf("\n=== Conclusion ===\n");
   if (mr->alert_flags) {
     printf(
       "RESULT: TAMPER ALERT — CTR config drift detected at sample time\n"
       "  Inspect alert_flags above; the SM observed that mstateen0 /\n"
       "  sctrctl / sctrdepth deviated from the Phase-1 baseline.\n");
+  } else if (cfg_run) {
+    if (cfg_passed) {
+      printf(
+        "RESULT: TRACE VALID — every observed branch matches the CFG.\n"
+        "  No control-flow integrity violation detected at mtime %lu.\n",
+        (unsigned long)mr->mtime);
+    } else {
+      printf(
+        "RESULT: *** CONTROL-FLOW INTEGRITY VIOLATION DETECTED ***\n"
+        "  The signed trace contains branches that do not lie on any\n"
+        "  edge of the vendor-supplied static CFG.  This is the textbook\n"
+        "  signature of an attacker-controlled return target -- e.g. a\n"
+        "  ROP gadget chain entered via an overwritten saved RA.\n");
+    }
   } else if (mr->verdict == MONITOR_VERDICT_UNKNOWN) {
     printf(
       "RESULT: RAW EVIDENCE SIGNED — verdict pending CFG verification\n"
-      "  Phase 4: this build ships the trace + WRPTR + (zeroed for now)\n"
-      "  binary hash to a verifier that will run CFG-based path checking\n"
-      "  against the vendor's control-flow description.  Pass --cfg and\n"
-      "  --binary in Phase 6+ to actually validate the trace.\n");
+      "  Pass --cfg <cfg.json> --binary <elf> to validate the trace\n"
+      "  against the vendor's control-flow description.\n");
   } else if (mr->verdict == MONITOR_VERDICT_ROP) {
     printf(
       "RESULT: UNINTENDED USE CONFIRMED (legacy in-enclave heuristic)\n"
@@ -186,5 +274,6 @@ int main(int argc, char* argv[]) {
     printf("RESULT: No anomaly observed at the time of this snapshot.\n");
   }
 
+  if (cfg_run && !cfg_passed) return 4;
   return 0;
 }
