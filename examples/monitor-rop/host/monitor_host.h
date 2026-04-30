@@ -8,9 +8,11 @@
 #include "edge/edge_common.h"
 #include "host/keystone.h"
 #include "verifier/Report.hpp"
+#include "shared/rop_policy.h"
 
-#define OCALL_COPY_REPORT  1
-#define OCALL_GET_NONCE    2
+#define OCALL_COPY_REPORT      1
+#define OCALL_GET_NONCE        2
+#define OCALL_GET_BINARY_INFO  3   /* Phase 7: SHA3-256 + .text bounds */
 
 /* Wraps the shared-buffer pointer arithmetic used by all ocall handlers. */
 class SharedBuf {
@@ -47,6 +49,14 @@ public:
     : eapp_(eapp), rt_(rt), ld_(ld), params_(params),
       nonce_(std::move(nonce)) {}
 
+  /* Optional binary-info bundle handed to the eapp via OCALL.
+   * When set, the eapp uses these to filter the SM ring and embed
+   * the daemon SHA3-256 into report.expected_binary_hash. */
+  void set_binary_info(const struct binary_info& bi) {
+    binary_info_     = bi;
+    have_binary_info_ = true;
+  }
+
   /* Runs the enclave; returns the filled attestation report. */
   Report run();
 
@@ -56,7 +66,11 @@ private:
   std::string         nonce_;
   std::unique_ptr<Report> report_;
 
+  bool                have_binary_info_ = false;
+  struct binary_info  binary_info_{};
+
   void dispatch(void* shbuf);
   void handle_get_nonce(SharedBuf& sb);
   void handle_copy_report(SharedBuf& sb);
+  void handle_get_binary_info(SharedBuf& sb);
 };

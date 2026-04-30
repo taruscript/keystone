@@ -17,10 +17,26 @@ target_compile_options(${daemon_bin} PRIVATE
 target_link_options(${daemon_bin} PRIVATE
   -static -no-pie -fno-stack-protector)
 
+# Phase 7: extract the vendor-side CFG description right after the
+# daemon links.  cfg_extract.py shells out to riscv64 objdump.  We let
+# the script auto-detect the toolchain on PATH since Buildroot puts
+# riscv64-buildroot-linux-gnu-objdump in the per-package host bin dir
+# we already inherit.
+set(cfg_extract_py
+  ${KEYSTONE_SDK_DIR}/tools/cfg_extract/cfg_extract.py)
+set(daemon_cfg ${CMAKE_CURRENT_BINARY_DIR}/${daemon_bin}.cfg.json)
+add_custom_command(
+  TARGET ${daemon_bin} POST_BUILD
+  BYPRODUCTS ${daemon_cfg}
+  COMMAND python3 ${cfg_extract_py}
+          $<TARGET_FILE:${daemon_bin}> ${daemon_cfg}
+  COMMENT "Extracting CFG for ${daemon_bin} via cfg_extract.py")
+
 add_keystone_package(${daemon_bin}-package
   ${package_name}
   "${package_script}"
   ${daemon_bin}
+  ${daemon_cfg}
   ${CMAKE_CURRENT_SOURCE_DIR}/exploit.py
   ${CMAKE_CURRENT_SOURCE_DIR}/README.md)
 

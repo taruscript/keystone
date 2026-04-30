@@ -23,8 +23,9 @@
 #include "edge/edge_common.h"
 #include "shared/rop_policy.h"
 
-#define OCALL_COPY_REPORT  1
-#define OCALL_GET_NONCE    2
+#define OCALL_COPY_REPORT      1
+#define OCALL_GET_NONCE        2
+#define OCALL_GET_BINARY_INFO  3   /* Phase 7 */
 
 #define REPORT_BUFSIZE     2048
 
@@ -84,12 +85,29 @@ int main(void) {
   unsigned long copy_len = retdata.size < 32u ? retdata.size : 32u;
   copy_from_shared(nonce, retdata.offset, copy_len);
 
-  /* ── Step 2: Pull the latest snapshot from the SM ring ─────────────── */
-  size_t sn_count = 0;
-  int rc = get_ctr_snapshots(&snap, sizeof(snap), &sn_count);
-  (void)rc;
+  /* ── Step 2: Receive binary_info from host (Phase 7) ──────────────── */
+  static struct binary_info bi;
+  ocall(OCALL_GET_BINARY_INFO, NULL, 0, &retdata, sizeof(struct edge_data));
+  if (retdata.size >= sizeof(bi))
+    copy_from_shared(&bi, retdata.offset, sizeof(bi));
 
-  /* ── Step 3: Build the monitor report ─────────────────────────────── */
+  /* ── Step 3: Pull the daemon-side snapshot from the SM ring ──────── */
+  size_t sn_count = 0;
+  if (bi.text_size != 0) {
+    size_t found = 0;
+    get_ctr_snapshot_by_range(&snap, sizeof(snap),
+                                (uintptr_t)bi.text_base,
+                                (uintptr_t)(bi.text_base + bi.text_size),
+                                &found);
+    if (found) sn_count = 1;
+  }
+  /* Fallback: when no binary info was supplied OR no daemon-side
+   * snapshot is currently in the ring, take the most recent one so the
+   * report is still useful for tamper-drift inspection. */
+  if (sn_count == 0)
+    get_ctr_snapshots(&snap, sizeof(snap), &sn_count);
+
+  /* ── Step 4: Build the monitor report ─────────────────────────────── */
   static struct monitor_report report;
   for (size_t i = 0; i < sizeof(report); i++)
     ((unsigned char *)&report)[i] = 0;
@@ -104,13 +122,17 @@ int main(void) {
      * the empty-ring condition rather than a missing report. */
     report.verdict = MONITOR_VERDICT_UNKNOWN;
   }
+  /* Embed the daemon binary measurement supplied by the host so the
+   * verifier can reject reports paired with the wrong CFG file. */
+  for (int i = 0; i < 32; i++)
+    report.expected_binary_hash[i] = bi.sha3_256[i];
 
-  /* ── Step 4: Sign via attest_enclave (magic != ROP_ATTEST_MAGIC ⇒ SM
+  /* ── Step 5: Sign via attest_enclave (magic != ROP_ATTEST_MAGIC ⇒ SM
    *           will sign verbatim, no on-the-fly analysis) ──────────── */
   static char report_buf[REPORT_BUFSIZE];
   attest_enclave(report_buf, &report, sizeof(report));
 
-  /* ── Step 5: Hand the signed report to the host ────────────────────── */
+  /* ── Step 6: Hand the signed report to the host ────────────────────── */
   ocall(OCALL_COPY_REPORT, report_buf, REPORT_BUFSIZE, 0, 0);
 
   EAPP_RETURN(0);

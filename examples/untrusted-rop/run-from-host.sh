@@ -52,8 +52,13 @@ SSH '
 '
 
 echo "[host] 2. starting vuln-server in guest"
+# Busybox pkill is finicky -- iterate ps output and kill explicitly so
+# stale daemons from a previous run cannot keep port 17777 reserved.
 SSH '
-    pkill -f vuln-server 2>/dev/null || true
+    for pid in $(ps | awk "/vuln-server/ && !/awk/ {print \$1}"); do
+      kill -9 "$pid" 2>/dev/null || true
+    done
+    sleep 0.3
     cd /tmp/rop/pkg
     nohup ./vuln-server >daemon.out 2>daemon.err </dev/null &
     sleep 0.5
@@ -78,14 +83,40 @@ SSH 'echo "--- daemon.err ---" && cat /tmp/rop/pkg/daemon.err 2>/dev/null;
      echo "--- daemon.out ---" && cat /tmp/rop/pkg/daemon.out 2>/dev/null;
      echo "--- ps ---" && ps | grep vuln-server | grep -v grep || true'
 
-echo "[host] 5. running monitor-rop in guest"
+echo "[host] 5. extracting monitor-rop in guest (without auto-running its package script)"
 SSH '
     mkdir -p /tmp/mon && rm -rf /tmp/mon/pkg
-    /usr/share/keystone/examples/monitor-rop.ke --target /tmp/mon/pkg
-' | tee /tmp/untrusted-rop-monitor.out
+    /usr/share/keystone/examples/monitor-rop.ke --target /tmp/mon/pkg --noexec >/dev/null
+'
 
-echo "[host] 6. cleaning up daemon"
-SSH 'pkill -f vuln-server 2>/dev/null || true'
+echo "[host] 5b. reading vuln-server .text bounds from cfg.json"
+# Pull cfg.json out of the guest so we can use the host's python3
+# (Buildroot's busybox userland intentionally has no Python3).
+SCP=( scp -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null
+      -o LogLevel=ERROR -P "$KEYSTONE_PORT" )
+sshpass -p "$GUEST_PASS" "${SCP[@]}" \
+    "$GUEST_USER@$GUEST_HOST:/tmp/rop/pkg/vuln-server.cfg.json" \
+    /tmp/untrusted-rop-cfg.json >/dev/null
+TEXT_BASE=$(python3 -c 'import json; print(json.load(open("/tmp/untrusted-rop-cfg.json"))["text_base"])')
+TEXT_SIZE=$(python3 -c 'import json; print(json.load(open("/tmp/untrusted-rop-cfg.json"))["text_size"])')
+echo "[host]   text_base=$TEXT_BASE  text_size=$TEXT_SIZE"
+
+echo "[host] 5c. running monitor-rop with binary info (eapp can now filter the SM ring)"
+SSH "cd /tmp/mon/pkg && ./monitor-runner monitor-eapp eyrie-rt loader.bin \
+        --sm-bin fw_jump.bin --out report.json \
+        --daemon-binary /tmp/rop/pkg/vuln-server \
+        --text-base $TEXT_BASE --text-size $TEXT_SIZE" | tee /tmp/untrusted-rop-monitor.out
+
+echo "[host] 6. CFG-based third-party verification"
+SSH "cd /tmp/mon/pkg && ./monitor-verify report.json \
+        --cfg /tmp/rop/pkg/vuln-server.cfg.json \
+        --binary /tmp/rop/pkg/vuln-server" | tee /tmp/untrusted-rop-verify.out
+
+echo "[host] 7. cleaning up daemon"
+SSH 'for pid in $(ps | awk "/vuln-server/ && !/awk/ {print \$1}"); do
+       kill -9 "$pid" 2>/dev/null || true
+     done'
 
 echo
-echo "[host] done.  monitor-rop output saved to /tmp/untrusted-rop-monitor.out"
+echo "[host] done.  monitor-rop output : /tmp/untrusted-rop-monitor.out"
+echo "[host]        monitor-verify out : /tmp/untrusted-rop-verify.out"

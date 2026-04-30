@@ -22,6 +22,10 @@
 #include "verifier/test_dev_key.h"
 #include "shared/rop_policy.h"
 
+extern "C" {
+#include "common/sha3.h"
+}
+
 static void print_monitor_report(Report& report) {
   const void* data  = report.getDataSection();
   size_t      dsize = report.getDataSize();
@@ -89,21 +93,31 @@ int main(int argc, char* argv[]) {
   if (argc < 4) {
     fprintf(stderr,
             "Usage: %s <eapp> <eyrie-rt> <loader.bin> [--sm-bin <fw>] "
-            "[--out <report.json>]\n", argv[0]);
+            "[--out <report.json>] [--daemon-binary <path>] "
+            "[--text-base <hex>] [--text-size <hex>]\n", argv[0]);
     return 1;
   }
 
-  const char* eapp_file   = argv[1];
-  const char* rt_file     = argv[2];
-  const char* ld_file     = argv[3];
-  const char* sm_bin_file = nullptr;
-  const char* out_file    = nullptr;
+  const char* eapp_file       = argv[1];
+  const char* rt_file         = argv[2];
+  const char* ld_file         = argv[3];
+  const char* sm_bin_file     = nullptr;
+  const char* out_file        = nullptr;
+  const char* daemon_bin      = nullptr;
+  uint64_t    text_base       = 0;
+  uint64_t    text_size       = 0;
 
   for (int i = 4; i < argc; i++) {
     if (strcmp(argv[i], "--sm-bin") == 0 && i + 1 < argc)
       sm_bin_file = argv[++i];
     else if (strcmp(argv[i], "--out") == 0 && i + 1 < argc)
       out_file = argv[++i];
+    else if (strcmp(argv[i], "--daemon-binary") == 0 && i + 1 < argc)
+      daemon_bin = argv[++i];
+    else if (strcmp(argv[i], "--text-base") == 0 && i + 1 < argc)
+      text_base = strtoull(argv[++i], nullptr, 0);
+    else if (strcmp(argv[i], "--text-size") == 0 && i + 1 < argc)
+      text_size = strtoull(argv[++i], nullptr, 0);
   }
 
   /* Generate a random 32-byte nonce */
@@ -115,6 +129,25 @@ int main(int argc, char* argv[]) {
 
   Keystone::Params params;
   MonitorHost host(eapp_file, rt_file, ld_file, params, std::string(nonce_str));
+
+  /* Phase 7: if the orchestration script gave us a daemon binary plus
+   * its .text bounds, hash the file and hand the bundle to the eapp via
+   * OCALL_GET_BINARY_INFO. */
+  if (daemon_bin && text_size != 0) {
+    std::ifstream bf(daemon_bin, std::ios::binary);
+    if (!bf) { perror(daemon_bin); return 1; }
+    std::vector<uint8_t> bytes(
+        (std::istreambuf_iterator<char>(bf)),
+         std::istreambuf_iterator<char>());
+    struct binary_info bi;
+    sha3((void*)bytes.data(), bytes.size(), bi.sha3_256, 32);
+    bi.text_base = text_base;
+    bi.text_size = text_size;
+    host.set_binary_info(bi);
+    printf("[host] daemon binary hashed (SHA3-256) text=[0x%lx, +0x%lx)\n",
+           (unsigned long)text_base, (unsigned long)text_size);
+  }
+
   Report report = host.run();
 
   printf("\n[host] Checking attestation report signatures...\n");

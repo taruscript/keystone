@@ -66,49 +66,66 @@ ls    # vuln-server, exploit.py, README.md
 python3 exploit.py
 # daemon 側: *** ROP REACHED win() ***  (そのまま pause で待機)
 
-# 5) 直後に monitor-rop を起動(CTR ring がまだ覚えてるうちに)
-mkdir -p /tmp/mon && rm -rf /tmp/mon/pkg
-/usr/share/keystone/examples/monitor-rop.ke --target /tmp/mon/pkg
+# 5) monitor-rop を起動(CFG ベース検証, Phase 4〜7)
+#    daemon の SHA3-256 と .text 範囲を OCALL で eapp に渡し、
+#    SM の range filter で daemon 由来 snapshot を選んで署名する。
+#    手動でやる場合は run-from-host.sh の中身を参照。
+bash $KEYSTONE/examples/untrusted-rop/run-from-host.sh
 
-# 6) 署名付きレポートを確認
-cat /tmp/mon/pkg/report.json | head
-# Verdict: raw evidence signed (verdict pending CFG verification)
-# Phase 4 以降は SM/eapp は judgement を出さず、verifier 側で CFG 照合する。
-# Phase 6 までの暫定動作として monitor-rop は raw trace + WRPTR を含む
-# 署名済みレポートを返すだけになる。
+# 6) ホスト側の標準 verifier で CFG 照合
+#    expected_binary_hash と CFG (vuln-server.cfg.json) を突き合わせ、
+#    観測 trace が CFG の合法 edge 集合に含まれるか確認する。
+#    出力末尾に "CONTROL-FLOW INTEGRITY VIOLATION DETECTED" が出れば検出。
+```
+
+`monitor-rop` パッケージには **`monitor-cfg-test`** という self-test
+バイナリも同梱されている。これは CFG だけ与えると合成 trace を作って
+checker を走らせ、`RA HIJACK ... (rop_step)` を実証する。Phase 8 の
+live snapshot pipeline 改良前でも CFG checker そのものの動作確認に
+使える。
+
+```sh
+/tmp/mon/pkg/monitor-cfg-test \
+    --cfg /tmp/rop/pkg/vuln-server.cfg.json \
+    --binary /tmp/rop/pkg/vuln-server
+# --- case "legal call/return"            -> TRACE VALID
+# --- case "ROP chain ... rop_step"       -> *** CFI VIOLATION DETECTED ***
 ```
 
 ## 既知の限界 / 次の改善
 
-> **検知ロジックは heuristic ベース**: 現状の検知は `near_run >= 5`
-> (同一 from-PC からの連続 RETURN)という demo-tuned ヒューリスティック
-> に依存している。これを CFG ベースの厳密検証に置き換える計画は
-> [`docs/cfa-design.md`](../../docs/cfa-design.md) を参照(Phase 4〜7)。
+> **検知ロジックは Phase 4 で heuristic から CFG ベース検証へ移行済**。
+> SM 側に判定はなく、verifier (`monitor-verify --cfg --binary`) が
+> vendor 提供の CFG と突き合わせて CFI 違反を flag する。詳細は
+> [`docs/cfa-design.md`](../../docs/cfa-design.md) §3〜§6。
 
-1. **タイミング**: CTR は per-CPU で 256 entry / 約 25μs で一周。
-   exploit と monitor-rop の起動間隔が長いと、daemon の ROP 痕跡が
-   他プロセスの分岐で上書きされる。`win()` で `pause()` してプロセス
-   を生かすことで一定の時間 latch される。
+1. **live snapshot pipeline の制約**: SM ring は kHz オーダーで
+   ローテーションし、daemon が動いた数秒後には daemon の trace は
+   既に上書きされていることが多い。さらに enclave bootstrap (loader /
+   runtime / eapp) が daemon と同じ低 VA に link されているため
+   address-range filter だけでは混同する。現実装は `satp != self`
+   + `depth >= 16` + `range hit > 50%` を組み合わせて絞り込んで
+   いるが、確実性に欠ける。Phase 8 (`docs/cfa-design.md` §12) で
+   `keystone-driver` の ioctl から daemon satp を取り出して
+   passthrough する設計を予定。
 
-2. **satp フィルタ未実装**: SM ring には全 U-mode プロセスの分岐が
-   混在する。monitor-rop は最近の snapshot を返してもらうだけなので
-   daemon 以外の snapshot がヒットすると false negative になる可能性。
-   `docs/untrusted-rop-design.md` §8 の satp フィルタ実装が次の改善
-   ポイント(CFA 化と合わせて Phase 4 で対応予定)。
+2. **タイミング**: CTR は per-CPU で 256 entry / 約 25μs で一周。
+   exploit と monitor-rop の起動間隔が長いと daemon の ROP 痕跡が
+   他プロセスの分岐で上書きされる。`win()` の `pause()` でプロセス
+   を生かしても、CTR は U-mode のみ記録なので CPU が daemon を
+   スケジュールしない限りエントリは伸びない(本質的には 1. に帰着)。
 
 3. **Linker relax 起因のアドレス変動**: `rop_step` / `win` のアドレス
    はビルドのたびに変わりうる。`exploit.py` の定数を毎回更新する必要
-   がある(daemon の stderr で確認できるので運用上は許容)。
-   CFA 化後は binary hash + CFG が attestation に同梱されるので、
-   verifier 側で symbol→addr の解決を自動化できる。
+   がある(daemon の stderr で確認できるので運用上は許容)。CFA 化後は
+   binary hash + CFG が attestation に同梱されるので、verifier 側で
+   symbol→addr の解決を自動化できる。
 
 4. **gadget 単独**: 現在のチェーンは `rop_step` と `win` だけ。
    実用的な ROP は register 操作 / syscall 呼び出しなどを含むが、
-   検知側は分岐パターンだけ見るので、単純チェーンでも検知の論証
-   としては成立する。CFA 化すれば任意の gadget 構成でも CFG 違反
-   として検出できる。
+   CFG ベース検証は任意の gadget 構成で saved-RA hijack を捕まえる
+   ので論証としては成立する(`monitor-cfg-test` で実証済)。
 
-5. **検知ロジックの脆さ**: `near_run >= 5` は本 demo の `rop_step`
-   gadget(同一 callsite からの直接 ret 連発)に合わせて調整した値。
-   forwarding gadget や stack pivot を含む実ROP は逃れられる。
-   詳細と恒久対策は `docs/cfa-design.md` を参照。
+5. **検知ロジックの限界**: data-only attack や control-data only attack
+   は CFA でも検出不可。signal handler / setjmp による合法な ra 変更も
+   現実装はサポートしない。詳細は `docs/cfa-design.md` §7。

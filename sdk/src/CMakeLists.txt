@@ -16,3 +16,9 @@ install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/common
   DESTINATION ${out_dir}/include)
 install(DIRECTORY ${CMAKE_SOURCE_DIR}/include/shared
   DESTINATION ${out_dir}/include)
+
+# Phase 5+: vendor-side CFG extraction script used by examples'
+# POST_BUILD steps to ship a cfg.json alongside the daemon binary.
+install(DIRECTORY ${CMAKE_SOURCE_DIR}/tools
+  DESTINATION ${out_dir}
+  USE_SOURCE_PERMISSIONS)

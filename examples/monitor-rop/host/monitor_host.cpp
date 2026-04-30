@@ -56,6 +56,17 @@ void MonitorHost::handle_copy_report(SharedBuf& sb) {
   sb.set_ok();
 }
 
+void MonitorHost::handle_get_binary_info(SharedBuf& sb) {
+  /* Always return a struct -- if the host runner did not configure
+   * binary info we send a zeroed one so the eapp can detect the
+   * "no info supplied" case via text_size == 0. */
+  struct binary_info bi = have_binary_info_ ? binary_info_ : binary_info{};
+  if (sb.setup_wrapped_ret(&bi, sizeof(bi)))
+    sb.set_ok();
+  else
+    sb.set_bad_ptr();
+}
+
 void MonitorHost::dispatch(void* shbuf) {
   auto* ec = reinterpret_cast<struct edge_call*>(shbuf);
   uintptr_t base = reinterpret_cast<uintptr_t>(shbuf);
@@ -63,8 +74,9 @@ void MonitorHost::dispatch(void* shbuf) {
   SharedBuf sb(base, 4096, ec);
 
   switch (ec->call_id) {
-    case OCALL_GET_NONCE:    handle_get_nonce(sb);   break;
-    case OCALL_COPY_REPORT:  handle_copy_report(sb); break;
+    case OCALL_GET_NONCE:        handle_get_nonce(sb);        break;
+    case OCALL_COPY_REPORT:      handle_copy_report(sb);      break;
+    case OCALL_GET_BINARY_INFO:  handle_get_binary_info(sb);  break;
     default:
       printf("[host] unknown ocall id %lu\n", ec->call_id);
       sb.set_bad_ptr();
