@@ -823,6 +823,35 @@ unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
     goto unlock;
   }
 
+  /* Phase 9: when the caller knows the target_satp, FIRST consult the
+   * per-satp preserved table.  That table latches the deepest non-
+   * enclave snapshot ever seen for each satp, so attack-rich frames
+   * survive ring rotation and we don't have to race the kHz trap
+   * stream.  Only fall through to the ring walk if the table has
+   * nothing for this satp. */
+  if (target_satp != 0) {
+    const struct ctr_snapshot *p =
+        ctr_snapshot_get_preserved_for_satp(target_satp);
+    if (p) {
+      /* Cross-check the range constraint as a second-line filter. */
+      int hits = 0;
+      for (uint32_t k = 0; k < p->depth; k++) {
+        uint64_t from = p->entries[k].from;
+        if (from >= (uint64_t)range_lo && from < (uint64_t)range_hi) {
+          hits = 1; break;
+        }
+      }
+      if (hits) {
+        if (copy_from_sm(dest, (void *)p, sizeof(*p))) {
+          ret = SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+          goto unlock;
+        }
+        *out_found = 1;
+        goto unlock;
+      }
+    }
+  }
+
   head = ctr_snapshot_head();
 
   /* In Phase 8 mode (target_satp != 0) we walk newest-first because the

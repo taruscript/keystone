@@ -58,6 +58,14 @@ uint32_t ctr_snapshot_last_alert(void);
  * when the SM has never seen an alert since boot. */
 const struct ctr_snapshot *ctr_snapshot_get_preserved_alert(void);
 
+/* Phase 9: returns the preserved snapshot for the given non-enclave
+ * satp, or NULL when no slot matches.  Each non-enclave satp keeps
+ * its deepest snapshot ever seen so attack-rich frames are not
+ * crowded out by quieter follow-up samples (see ctr_snapshot.c for
+ * the eviction policy). */
+const struct ctr_snapshot *
+ctr_snapshot_get_preserved_for_satp(uint64_t satp);
+
 /* Register ctr_snapshot_take() as the OpenSBI per-trap hook
  * (see patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch).
  * Called once per hart from sm_init after keystone_ctr_init().  After
