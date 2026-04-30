@@ -9,7 +9,7 @@
 
 RISC-V Keystone enclave 上で、**untrusted Linux 側で動く daemon の
 ROP 攻撃を Hardware CTR (Ssctr) と Enclave attestation の組み合わせで
-リモート検知できる**。具体的には:
+リモート検知する** 仕組みを構築している。コンポーネントとデータフロー:
 
 1. Security Monitor (M-mode) が HW CTR を専有(`mstateen0[CTR]=0`)
    し、kernel-rooted attacker でも CTR 監視を無効化できないようにする
@@ -23,9 +23,34 @@ ROP 攻撃を Hardware CTR (Ssctr) と Enclave attestation の組み合わせで
 5. saved RA を踏み倒した return(= ROP の本質的特徴)が **`RA HIJACK`
    violation** として具体アドレス付きで検出される
 
-論証強度: Phase 6 の self-test (`monitor-cfg-test`) で "正常 trace は
-VALID, gadget chain への hijack は具体的 violation を出す" ことを
-合成 trace で実証済。
+### 何がどこまで実証されているか — 先に明記
+
+このシステムは「コンポーネント単位で機能を実証」と「live end-to-end
+で gadget chain を flag」を **同列に語ってはいけない**:
+
+- **コンポーネント単位(実証済)**:
+  - Phase 6 の self-test `monitor-cfg-test` が、`vuln-server.cfg.json`
+    の実アドレスから合成した trace を CFG checker に直接食わせ、
+    正常 trace → `TRACE VALID`, gadget chain hijack →
+    `RA HIJACK ... (rop_step)` の具体的 violation を出すことを実証
+  - SM 側 CTR 専有・signed report 発行・satp filter・per-satp preserve
+    の各段は live end-to-end で動作確認済(§5 step 3 で signed report が
+    daemon の satp/binary hash と一致することを確認できる)
+- **live end-to-end gadget chain 検出(部分達成・確率依存)**:
+  - §5 step 3 の live demo の典型出力は `RESULT: TRACE VALID`。これは
+    captured frame が **post-attack busy-loop の合法 path** であるため
+    で、検出ロジックの失敗ではなく「攻撃時 CTR 状態を live で取り
+    そびれた」結果
+  - 攻撃時 frame そのものが SM ring に届くタイミングで monitor-rop が
+    起動できれば flag するが、現 preserve policy(deepest-first wins,
+    1 slot)では post-attack 同 depth frame が locking-in されがち
+  - 詳細は §7「既知の限界」と
+    [`cfa-design.md §13.4`](./cfa-design.md) を参照
+
+つまり「CFG checker が ROP を捕まえる」と「live で必ず捕まる」は別問題で、
+**前者は実証済、後者は確率依存**。論証としては前者で十分(検出ロジック
+の正しさは合成 trace で示せれば足りる)が、デモの見栄えとして後者まで
+詰めるかは Phase 10 candidate の論点。
 
 ## 2. アーキテクチャ俯瞰
 
@@ -214,7 +239,7 @@ disown
 until grep -q "buildroot login:" /tmp/qemu.log; do sleep 5; done; echo READY
 ```
 
-### 3. live ROP detection (Phase 1〜9 全経路)
+### 3. live pipeline 動作確認 (Phase 1〜9 全経路)
 ```sh
 bash examples/untrusted-rop/run-from-host.sh
 ```
@@ -232,8 +257,14 @@ Trace entries skipped         : 0
 Violations                    : 0
 RESULT: TRACE VALID
 ```
-**意味**: pid → satp 解決 → SM 側で daemon-tagged snapshot を preserve →
-verifier に届き → CFG 検証通過(post-attack busy-loop は合法 path)。
+**この出力の読み方**: 各段が動いていることの確認 — pid → satp 解決,
+SM 側で daemon-tagged snapshot が preserve され, signature chain が
+verifier に届き, CFG 検証が走った。ただし captured frame は典型的に
+**post-attack busy-loop の合法 path**(rop_step gadget が実行された
+瞬間の CTR 状態は §7 の preserve policy で locking-in されないため)
+なので、`TRACE VALID` は **「pipeline 健全」の意であり「ROP が無かった」
+の意ではない**。 gadget chain の検出ロジックそのものは次の step 4
+self-test で確認する。
 
 ### 4. CFG checker 単体テスト(Phase 6 self-test)
 guest 内で:
@@ -343,10 +374,31 @@ struct binary_info {
 - **ptrace_may_access が GPL export されておらず**、driver は
   `CAP_SYS_PTRACE` で代替(demo は root 実行で問題なし、production は
   kernel patch 推奨)
-- **deepest-first wins policy**: SM 側 preserve buffer は per-satp で
-  最も深い snapshot を locking-in する。post-attack busy-loop frame で
-  満杯の depth=256 が最初に saved されるため、**攻撃時 frame そのもの
-  を live demo で flag するのは確率に依存**(`docs/cfa-design.md §13.4`)
+- **deepest-first wins, 1 slot policy** — §1 で言及した live end-to-end
+  の確率依存性の直接の原因。設計選択の根拠と trade-off を記録しておく:
+
+  - **なぜ 1 slot か**: ring (256 slots × 6 KiB = 1.5 MiB) と
+    Linux kernel image (0x80200000) の間に挟まれた SM region
+    に置く必要があり、`.bss` を太らせると linker が
+    `sanctum_*` keys 領域(0x801ff000 固定)を踏み越える。Phase 9
+    bring-up 中、4 slot 版で boot に失敗し 1 slot に縮めた経緯
+    あり(`cfa-design.md §13.2`)。実機(より大きな SM 領域を
+    持つ platform)では N slot 化は安全に拡張可能。
+  - **なぜ deepest-first wins(strict `>`)か**: 同 depth の更新を
+    許す(`>=`)と、daemon が depth=256 で busy-loop している間
+    per-trap で 6 KiB sbi_memcpy が走り、kHz 帯の trap 上で
+    kernel boot が starve(OpenSBI banner にも到達しない symptom
+    を Phase 9 bring-up で実測済)。strict `>` は memcpy を実質
+    一回限りにする生存戦略でもある。
+  - **N slot 化したときの選択肢**: (a) FIFO 的に古い frame を捨てる
+    → 最初に lock-in した frame を上書きできるので live で
+    gadget chain を捕まえやすくなるが、tamper drift など
+    "古いが価値がある" frame を失う; (b) 最も深い N 個を保持
+    → 同 depth が大量に流れる現状 daemon では結局 strict `>` 相当
+    の挙動になる; (c) **content-aware**(RET/CALL バランス重視で
+    保存)— 旧 ROP_LIKELY heuristic の SM 内部復活に近い。本研究
+    の「SM は raw 観測者・判定は verifier」という Phase 4 の方針
+    と相性が悪い。論文用実験データ取得時に再考(`cfa-design.md §13.4`)。
 - **論証**: gadget chain 検出の論理的根拠は Phase 6 self-test
   (`monitor-cfg-test`)で `RA HIJACK ... (rop_step)` 出力が確認済
 
