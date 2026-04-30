@@ -3,7 +3,25 @@
 `untrusted-rop-design.md` の続編。Phase 1〜3 + C + D で構築した
 「SM が CTR を専有 → snapshot ring → enclave が署名」基盤の上に、
 **ベンダー側が知る正規 CFG と verifier 側で照合する**形で ROP 検知を
-rigorous 化する計画。Phase 4〜7 として実装する。
+rigorous 化する計画。Phase 4〜7 として実装する(完了済)+ Phase 8 で
+snapshot capture pipeline を補強する。
+
+---
+
+## 実装ステータス(2026-04-30 時点)
+
+| Phase | 内容 | 状態 |
+|-------|------|------|
+| **4** | SM 簡素化 + WRPTR + binary hash | ✓ 完了(コミット `3d40576`, `7bd1b08`) |
+| **5** | CFG 抽出ツール(`sdk/tools/cfg_extract/cfg_extract.py`) | ✓ 完了(コミット `d2a59ec`) |
+| **6** | Verifier の CFG checker + self-test | ✓ 完了(コミット `3018b5d`)。`monitor-cfg-test` で hand-crafted trace に対し `RA HIJACK ... (rop_step)` を検出することを実証 |
+| **7** | 配線統合(SBI / OCALL / CMake / orchestration) | ✓ 配線済。**ただし live snapshot pipeline の制約(後述)があり、live 実行で daemon の specific trace を確実に取れていない** |
+| **8** | Snapshot capture pipeline の補強(NEW) | 未着手。本ドキュメント §12 を参照 |
+
+Phase 6 までで CFG 検証ロジックの正しさは証明済(self-test)。Phase 7
+の live demo は配線が完成しており、verifier は CFI 違反を必ず flag する
+が、捕まえる trace が monitor enclave の bootstrap や loader 由来で、
+daemon の specific snapshot を選別できていないという制約が残る。
 
 ---
 
@@ -463,6 +481,78 @@ end-to-end で以下が再現可能:
 | ROP attacker が CFG-aware に gadget を選ぶ | "data-only attacks" や "control-data only" は CFA でも検出不可。論文の限界として明記 |
 | signal handler / setjmp による合法な ra 変更 | デモ daemon では未使用。一般化は future work |
 | 共有ライブラリ呼び出し | static binary 限定。dynamic linking は future work |
+| **live snapshot pipeline で daemon の trace が取れない** | **Phase 8 で対応(本ドキュメント §12)** |
+
+---
+
+## 7.5 Phase 7 で発覚した live snapshot pipeline の制約
+
+Phase 7 で配線を完成させた段階で、QEMU 上の end-to-end 実行を試したところ
+**「daemon の specific snapshot を SM ring から確実に取り出すのが難しい」**
+という制約が表面化した。Phase 6 の self-test では合成 trace で問題なく
+`RA HIJACK` を検出できているので、検出ロジック自体に問題はない。
+
+### 7.5.1 何が起きるか
+
+`run-from-host.sh` を回すと:
+
+1. daemon が起動・攻撃を受け、`win()` に到達して pause
+2. SSH で monitor-rop パッケージを展開し、monitor-runner を起動
+3. eapp が `OCALL_GET_BINARY_INFO` で daemon の SHA3-256 と
+   `[text_base, text_base+text_size)` を受け取る
+4. eapp が新 SBI `sm_get_ctr_snapshot_by_range` を呼び、
+   この範囲に from が落ちる snapshot を要求する
+5. SM は ring から該当する snapshot を返し、eapp が署名
+6. host 側で `monitor-verify --cfg --binary` が走る
+
+このうち **5** で取れる snapshot が daemon のものではなく、
+**enclave bootstrap (loader / runtime / eapp 自身)** 由来になる。
+verifier は trace と CFG が一致しないため `*** CONTROL-FLOW INTEGRITY
+VIOLATION DETECTED ***` を出力するが、これは「daemon の ROP を捕まえた」
+ではなく「daemon ではないコードが untrusted 側で動いていた」程度の
+論証になってしまう。
+
+### 7.5.2 なぜこうなるか
+
+- **Ring のローテーションが速い**: per-trap hook は 1 trap = 1 snapshot
+  で、4 vCPU + Linux 通常運用 + SSH session で kHz オーダーの trap が
+  走る。ring 256 slots は 1 秒未満で一周する。daemon は数秒前に動いた
+  ので、その snapshot は既に上書きされている可能性が高い。
+- **PC 範囲が衝突する**: vuln-server は `-static -no-pie` でリンクされ
+  `.text` が `0x10210` から始まる。一方 monitor enclave の eapp /
+  loader / eyrie-rt も Buildroot toolchain の標準で低 VA から `.text`
+  が並ぶ。Address-range filter だけでは混ざる。
+- **satp filter は完全ではない**: 現実装は「呼び出し元 eapp の satp と
+  一致する snapshot を除外」する。loader と runtime は eapp と異なる
+  satp を持つ場合があり、それらが filter を通過する。
+
+### 7.5.3 暫定的に入れた対策(現コミット時点)
+
+`get_ctr_snapshot_by_range` (sm/src/enclave.c) に以下を追加:
+
+- ring を **古い→新しい順** に走査(daemon は古い側に居るはず)
+- `s->depth < 16` の小さい snapshot は除外(bootstrap 系のミニ window
+  を弾く)
+- `s->satp == self_satp` を除外(eapp 自身の startup を弾く)
+- `entries[].from` の半数超が指定範囲に入る snapshot のみ採用
+  (loader の単発 hit を弾く)
+
+これで状態は改善するが、当該マシンで end-to-end 確実に daemon を
+拾えるところまでは届いていない。
+
+### 7.5.4 Phase 6 の self-test が代替する論証
+
+`monitor-cfg-test` が `vuln-server.cfg.json` の実アドレスから合成 trace
+を構築し、CFG checker が:
+
+- 正常 trace → `TRACE VALID`
+- `handle` の ret を `rop_step` に hijack した trace → 具体的 violation
+  (`RA HIJACK: shadow stack expected 0x108f4, observed return to
+  0x10688 (rop_step)`)
+
+を出力することを実証している。つまり「daemon の trace が手に入れば
+ROP は確実に検出できる」が、「live で daemon の trace を確実に手に
+入れる経路」が pipeline 側のギャップとして残っている形。
 
 ---
 
@@ -506,3 +596,105 @@ C++ + libelf で本格化するなら +3〜5 日。研究デモは Python 版で
 - 前段: [`untrusted-rop-design.md`](./untrusted-rop-design.md) — Phase 1〜3 + C + D の設計
 - 過去の CFA 設計(削除済): `keystone-before/docs/cfa-*.md` — ソフト計装ベースの旧設計、性能不足で破棄。本プランは CTR を data source に置くことで性能問題を回避する
 - 関連研究系列: C-FLAT, LO-FAT, ScaRR, BLAST, ATRIUM, TRACES — HW-assisted CFA の流れ。本研究は **mstateen0 による HW-enforced CTR isolation** が独自の貢献
+
+---
+
+## 12. Phase 8: snapshot capture pipeline の補強
+
+§7.5 で表面化した「live で daemon の trace を確実に SM ring から取り
+出す経路がない」を解消するための計画。Phase 7 までで配線は揃って
+いるので、本フェーズは「どの snapshot を引き当てるか」だけに集中する。
+
+### 12.1 設計の選択肢
+
+複数の候補を平行に列挙する(優先度順):
+
+1. **explicit satp passthrough**(本命)
+   host が daemon の satp 値を取得して OCALL で eapp に渡す。SBI の
+   range filter を `satp == target_satp` filter に置き換える。
+   Linux userspace から satp は読めないので keystone-driver に
+   ioctl `KEYSTONE_IOC_GET_PROC_SATP(pid)` を追加する。
+   SM 側は M-mode なので S-mode satp を直接読めるが、driver 経由
+   の方が attack surface が小さい(ioctl は kernel→userspace、
+   SM への口は増えない)。
+
+2. **ring の容量増 + 専用 preserve buffer**
+   `CTR_SNAPSHOT_RING_LEN` を 256→1024 へ。SM 領域 (KEYSTONE_SMM_SIZE)
+   を要拡張(sizeof(snapshot)=6KiB なので 6 MiB 必要)。さらに
+   `binary_info` を受け取った時点で SM が ring を遡って該当範囲を含む
+   snapshot を **preserved evidence buffer** にコピーしておく。
+   Linker addresses が衝突する問題は本質的には解決しないが、
+   時間帯マージンを稼げる。
+
+3. **PC range filter の精緻化**
+   Daemon の `text_base` だけでなく、`entries[]` の `to` も範囲チェック。
+   loader / runtime は libc を使わない (`-nostdlib`) ので呼び出し
+   target は短いレンジに集中する。daemon は libc 込みなので幅広い
+   target が出る。これを filter score に取り込む。簡易ながら効果は
+   限定的で 1. と組み合わせる必要あり。
+
+4. **trap-entry hook の condition narrowing**
+   per-trap で常に snapshot を取らず、`csr_read(satp)` が許可
+   リストにあるときだけ取る。リストは host から OCALL で渡す。
+   ring 圧迫を本質的に減らせるが、SM ↔ enclave のプロトコル拡張が
+   重い。長期改造扱い。
+
+**推奨: 1 を実装し、必要なら 3 を併用。2 はメモリコストが高く、
+4 は侵襲的。**
+
+### 12.2 1. explicit satp passthrough の詳細
+
+#### keystone-driver に ioctl 追加
+
+```c
+#define KEYSTONE_IOC_GET_PROC_SATP _IOR('k', 0x42, struct ks_proc_satp)
+struct ks_proc_satp {
+  __u32 pid;          /* IN  */
+  __u64 satp;         /* OUT */
+};
+```
+
+ハンドラは `pid_task(find_vpid(pid), PIDTYPE_PID)->mm->pgd` から
+satp を組み立てて返す。permission check は呼び出し元が same-uid
+or CAP_SYS_PTRACE。
+
+#### host runner
+
+orchestration 段階で daemon PID を `ps` で取得し
+(現状すでに`ps | grep vuln-server`で参照している)、
+`ioctl(/dev/keystone, KEYSTONE_IOC_GET_PROC_SATP, &args)` を
+発行して satp を得る。`struct binary_info` に `target_satp` フィールド
+を追加してそれを eapp に流す。
+
+#### eapp / SM
+
+新 SBI `sm_get_ctr_snapshot_by_satp(dst, dst_size, target_satp,
+range_lo, range_hi, &out_found)`。SM は ring を新→古に走査し、
+`s->satp == target_satp` かつ entries が指定範囲に入るものを返す。
+
+range filter は誤判定避けの保険として残す(同じ satp の別プロセスが
+ない前提だが、process reuse などで稀に衝突しうる)。
+
+### 12.3 完了条件
+
+- 通常起動の daemon trace を捕捉して `monitor-verify --cfg --binary`
+  が `TRACE VALID` を出すこと
+- ROP 攻撃直後の daemon trace を捕捉して具体的な
+  `RA HIJACK ... (rop_step)` violation を出すこと
+- false positive ゼロ(legal trace で violation を出さない)
+
+### 12.4 規模
+
+- driver の ioctl: 半日
+- SBI / eapp / host runner の改造: 1 日
+- 動作確認 + 微調整: 1 日
+
+合計 2〜3 日。
+
+### 12.5 着手のしないでおく根拠
+
+研究論証としては Phase 6 の self-test で「CFG checker が ROP の
+本質的特徴(saved RA hijack)を直接捕捉できる」ことが既に示されて
+いる。Phase 8 は demo の見栄えと運用上の使い勝手を改善する
+エンジニアリング作業であり、新規性はない。論文向けの実験データを
+取る段になったらまず着手するが、それまでは留保扱い。

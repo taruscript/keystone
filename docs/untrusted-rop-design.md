@@ -17,21 +17,28 @@ Enclave を**監視・署名エンジン**として使う構成へ転換する�
 | **Phase 2** | snapshot ring + per-trap hook + alert 検知 | ✓ ring 256 slots、preserved evidence buffer 含 |
 | **Phase 3 (A)** | monitor enclave + Ed25519 署名済みレポート | ✓ `examples/monitor-rop/` |
 | **Step C** | tamper シミュ → `ALERT_SCTRCTL_DRIFT` 遠隔検証 | ✓ `KEYSTONE_DEBUG_TAMPER_SIM=1` |
-| **Step D** | untrusted Linux プロセスの ROP 検知 end-to-end | ✓ `examples/untrusted-rop/`、ただし **heuristic ベース** |
+| **Step D** | untrusted Linux プロセスの ROP 検知 end-to-end (heuristic) | ✓(Phase 4 で heuristic 撤去済) |
+| **Phase 4** | SM heuristic 撤去 + WRPTR + binary hash | ✓ コミット `3d40576`, `7bd1b08` |
+| **Phase 5** | CFG 抽出ツール `sdk/tools/cfg_extract/cfg_extract.py` | ✓ コミット `d2a59ec` |
+| **Phase 6** | Verifier の CFG checker + self-test | ✓ コミット `3018b5d`。`monitor-cfg-test` で `RA HIJACK ... (rop_step)` を実証 |
+| **Phase 7** | 配線統合(SBI / OCALL / CMake / orchestration) | ✓ 配線完成。ただし live で daemon の specific snapshot を選別しきれていない |
+| **Phase 8** | snapshot capture pipeline 補強(satp passthrough) | 留保中。詳細は [cfa-design.md §12](./cfa-design.md) |
 
-### Step D の現状の弱点
+### 現状の論証
 
-検出は `near_run >= 5`(5 連続の近接 source-PC からの RETURN)という
-heuristic に依存している。これは demo 用 `rop_step` gadget の特徴
-(同一アドレスからの ret 連発)に強くフィットしているが、汎用 ROP に
-対する robustness、false positive 抑制の根拠が薄い。
+- 検出ロジックの正しさは **Phase 6 の self-test** で証明済
+  (合成 trace に対し `RA HIJACK ... (rop_step)` を出力)
+- live pipeline は **Phase 4〜7 で配線完了**、daemon 用の binary hash・
+  CFG・WRPTR を載せた署名付きレポートが verifier に届く
+- live で daemon の specific snapshot を引き当てる経路だけが gap で残る
+  → Phase 8 の `satp passthrough` で解消する計画
+  ([cfa-design.md §7.5 / §12](./cfa-design.md))
 
-### 次フェーズ: CFA への移行
+### この document の位置づけ
 
-ベンダー(プログラム提供者)の CFG 知識を verifier 側で活用し、
-heuristic を撤去する計画を **[cfa-design.md](./cfa-design.md)** に
-まとめている(Phase 4〜7)。本 design は Phase 1〜3 + C + D の設計を
-記録するものとして残し、以降の発展は CFA 設計書を参照すること。
+本 design は Phase 1〜3 + C + D の設計を記録する。Phase 4 以降の
+詳細は **[cfa-design.md](./cfa-design.md)** を参照(同 doc の
+§実装ステータス で全 Phase 進捗を一覧化している)。
 
 ---
 
