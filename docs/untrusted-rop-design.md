@@ -21,18 +21,20 @@ Enclave を**監視・署名エンジン**として使う構成へ転換する�
 | **Phase 4** | SM heuristic 撤去 + WRPTR + binary hash | ✓ コミット `3d40576`, `7bd1b08` |
 | **Phase 5** | CFG 抽出ツール `sdk/tools/cfg_extract/cfg_extract.py` | ✓ コミット `d2a59ec` |
 | **Phase 6** | Verifier の CFG checker + self-test | ✓ コミット `3018b5d`。`monitor-cfg-test` で `RA HIJACK ... (rop_step)` を実証 |
-| **Phase 7** | 配線統合(SBI / OCALL / CMake / orchestration) | ✓ 配線完成。ただし live で daemon の specific snapshot を選別しきれていない |
-| **Phase 8** | snapshot capture pipeline 補強(satp passthrough) | 留保中。詳細は [cfa-design.md §12](./cfa-design.md) |
+| **Phase 7** | 配線統合(SBI / OCALL / CMake / orchestration) | ✓ 配線完成 |
+| **Phase 8** | satp passthrough(`KEYSTONE_IOC_GET_PROC_SATP` + SBI satp 引数) | ✓ 配線済。pid → satp 解決と SM 側 satp filter まで動作 |
+| **Phase 9** | 攻撃時 snapshot の SM 側 auto-preservation | 留保中。詳細は [cfa-design.md §13](./cfa-design.md) |
 
 ### 現状の論証
 
 - 検出ロジックの正しさは **Phase 6 の self-test** で証明済
   (合成 trace に対し `RA HIJACK ... (rop_step)` を出力)
-- live pipeline は **Phase 4〜7 で配線完了**、daemon 用の binary hash・
-  CFG・WRPTR を載せた署名付きレポートが verifier に届く
-- live で daemon の specific snapshot を引き当てる経路だけが gap で残る
-  → Phase 8 の `satp passthrough` で解消する計画
-  ([cfa-design.md §7.5 / §12](./cfa-design.md))
+- live pipeline は **Phase 4〜8 で配線完了**、daemon 用の binary hash・
+  CFG・WRPTR・target_satp を載せた署名付きレポートが verifier に届く
+- 残る gap は「daemon の最も価値ある snapshot(攻撃直後の CTR)が SM
+  ring 上で短命で evict されがち」というタイミング問題のみ → Phase 9
+  の SM 側 auto-preservation で構造的に解消する計画
+  ([cfa-design.md §7.5 / §13](./cfa-design.md))
 
 ### この document の位置づけ
 
