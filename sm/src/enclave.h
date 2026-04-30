@@ -120,6 +120,7 @@ unsigned long get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
                                   unsigned long *out_count, enclave_id eid);
 unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
                                           uintptr_t range_lo, uintptr_t range_hi,
+                                          uint64_t  target_satp,
                                           unsigned long *out_found,
                                           enclave_id eid);
 // attestation

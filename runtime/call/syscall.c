@@ -156,11 +156,9 @@ void handle_syscall(struct encl_ctx* ctx)
   uintptr_t arg2 = ctx->regs.a2;
   uintptr_t arg3 = ctx->regs.a3;
   uintptr_t arg4 = ctx->regs.a4;
-
-  // We only use arg5 in these for now, keep warnings happy.
-#if defined(USE_LINUX_SYSCALL) || defined(USE_NET_SYSCALL)
+  /* arg5 carries target_satp for RUNTIME_SYSCALL_GET_CTR_SNAPSHOT_BY_RANGE
+   * (Phase 8) and is read by USE_LINUX_SYSCALL paths below. */
   uintptr_t arg5 = ctx->regs.a5;
-#endif /* IO_SYSCALL */
   uintptr_t ret = 0;
 
   ctx->regs.sepc += 4;
@@ -245,18 +243,20 @@ void handle_syscall(struct encl_ctx* ctx)
     break;
 
   case(RUNTIME_SYSCALL_GET_CTR_SNAPSHOT_BY_RANGE):;
-    /* Phase 7: ask the SM for the most recent snapshot whose
-     * entries[].from address falls in [arg2, arg3).
+    /* Phase 7+8: ask the SM for a snapshot matching the caller's
+     * filter.  arg5 carries target_satp (Phase 8 path: 0 disables the
+     * satp filter and falls back to Phase 7 heuristic mode).
      * arg0 = user-space destination (one snapshot)
      * arg1 = destination buffer size
      * arg2 = range_lo
      * arg3 = range_hi
-     * arg4 = optional user-space pointer to receive 0/1 (found). */
+     * arg4 = optional user-space pointer to receive 0/1 (found)
+     * arg5 = target_satp (or 0 for heuristic mode)              */
     {
       uintptr_t found = 0;
       ret = sbi_get_ctr_snapshot_by_range(rt_snapshot_buffer,
                                             sizeof(rt_snapshot_buffer),
-                                            arg2, arg3, &found);
+                                            arg2, arg3, arg5, &found);
       if (!ret && found) {
         size_t copy_bytes = sizeof(struct ctr_snapshot);
         if (copy_bytes > arg1)

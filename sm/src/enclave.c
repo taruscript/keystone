@@ -770,21 +770,30 @@ unlock:
   return ret;
 }
 
-/* Phase 7: copy the most recent snapshot whose entries[] reference the
- * caller-supplied PC range AND whose satp differs from the calling
- * enclave's own satp.  The satp filter matters because the monitor
- * eapp and the targeted daemon often link at overlapping low VA ranges
- * (both start near 0x10000), so a pure address-range filter would let
- * the eapp's own startup branches masquerade as the daemon's.  Excluding
- * snapshots tagged with the eapp's satp at sample time keeps us looking
- * at the right address space.
+/* Phase 7+8: copy a snapshot from the SM ring that matches a caller-
+ * supplied filter.  The filter has two modes:
  *
- * Walks the ring backwards from the head, scanning each non-empty slot
- * for any entry whose `from` address falls in [range_lo, range_hi).
- * Returns the first match copied into *dest.  Sets *out_found to 1 on
- * hit, 0 otherwise.  Range is inclusive-exclusive. */
+ *   target_satp != 0 (Phase 8 path): pin to a specific page table.
+ *     The host has resolved the daemon's pid to its Linux satp via
+ *     KEYSTONE_IOC_GET_PROC_SATP and passed that value in.  We accept
+ *     ONLY snapshots whose s->satp == target_satp.  This is the
+ *     reliable path -- different processes have different satps, and
+ *     kernel-side address spaces won't match a userspace satp value.
+ *
+ *   target_satp == 0 (Phase 7 fallback): heuristic filtering.
+ *     Walk the ring oldest-first, exclude the calling enclave's own
+ *     satp, drop tiny windows, require that more than half of each
+ *     candidate's entries land in the requested PC range.  Used when
+ *     the host did not supply a daemon satp (e.g. tamper-drift demos
+ *     that don't target a specific Linux process).
+ *
+ * Range filter [range_lo, range_hi) is consulted in both modes as a
+ * second-line check: a pinned satp could in theory be reused by a
+ * different binary across exec, so we still require the trace to
+ * touch the daemon's expected .text. */
 unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
                                           uintptr_t range_lo, uintptr_t range_hi,
+                                          uint64_t  target_satp,
                                           unsigned long *out_found,
                                           enclave_id eid)
 {
@@ -816,38 +825,58 @@ unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
 
   head = ctr_snapshot_head();
 
-  /* Walk the ring oldest-first.  The daemon being attested ran SECONDS
-   * before the monitor enclave loads, so by the time the eapp invokes
-   * this SBI the daemon's snapshots are at the BACK of the ring while
-   * the front holds enclave-bootstrap traces.  Searching from the
-   * oldest end finds daemon-era frames before they get crowded out by
-   * later candidates with overlapping address ranges (the loader and
-   * the runtime both link near 0x10000 just like the daemon does). */
+  /* In Phase 8 mode (target_satp != 0) we walk newest-first because the
+   * MOST RECENT snapshot tagged with the daemon's satp is the one that
+   * captures any post-attack activity (the daemon's pause() in win()
+   * does still produce traps because of timer interrupts, and traps
+   * fired while the daemon was running stamp the snapshot with its
+   * satp).  In the legacy heuristic mode we walk oldest-first since
+   * the daemon ran before the monitor enclave and the heuristic relies
+   * on age to distinguish daemon vs enclave bootstrap.  */
   for (uint32_t i = 0; i < CTR_SNAPSHOT_RING_LEN; i++) {
-    uint32_t idx = (head + i) % CTR_SNAPSHOT_RING_LEN;
+    uint32_t idx;
+    if (target_satp != 0)
+      idx = (head + CTR_SNAPSHOT_RING_LEN - 1u - i) % CTR_SNAPSHOT_RING_LEN;
+    else
+      idx = (head + i) % CTR_SNAPSHOT_RING_LEN;
     const struct ctr_snapshot *s = ctr_snapshot_get(idx);
 
     if (s->mtime == 0)
-      continue;       /* unused slot -- skip and keep looking forward */
-    if (s->depth < 16u)
-      continue;       /* tiny windows are usually enclave bootstrap or
-                         a kernel ecall handler -- not the long
-                         branch-stream the targeted daemon produces
-                         when it's actively running user code */
-    if (s->satp == self_satp)
-      continue;       /* eapp's own startup branches -- not what we want */
+      continue;       /* unused slot */
+    if (s->depth == 0)
+      continue;
 
-    /* Score: count entries whose `from` falls in the target range.
-     * We require strictly more than half so a stray loader frame whose
-     * one branch happens to land in the daemon's range cannot pass. */
+    if (target_satp != 0) {
+      /* Phase 8: hard match on satp.  No depth threshold here -- even
+       * a tiny window from the daemon is preferable to whatever else
+       * happens to be in the ring. */
+      if (s->satp != target_satp)
+        continue;
+    } else {
+      /* Phase 7 heuristic mode: exclude the calling eapp's own startup
+       * branches; require a substantial window to avoid loader/runtime
+       * micro-traces. */
+      if (s->depth < 16u)
+        continue;
+      if (s->satp == self_satp)
+        continue;
+    }
+
+    /* Range cross-check (always on): even with a pinned satp the trace
+     * must touch the daemon's expected .text bounds. */
     uint32_t hits = 0;
     for (uint32_t k = 0; k < s->depth; k++) {
       uint64_t from = s->entries[k].from;
       if (from >= (uint64_t)range_lo && from < (uint64_t)range_hi)
         hits++;
     }
-    if (hits * 2u <= s->depth)
-      continue;       /* not predominantly the daemon */
+    if (target_satp != 0) {
+      if (hits == 0)
+        continue;       /* no daemon-text branches at all */
+    } else {
+      if (hits * 2u <= s->depth)
+        continue;       /* not predominantly the daemon */
+    }
 
     if (copy_from_sm(dest, (void *)s, sizeof(*s))) {
       ret = SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;

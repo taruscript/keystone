@@ -8,6 +8,10 @@
 #include <asm/sbi.h>
 #include <linux/uaccess.h>
 #include <linux/string.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
+#include <linux/sched/mm.h>
+#include <linux/capability.h>
 
 int __keystone_destroy_enclave(unsigned int ueid);
 
@@ -193,6 +197,55 @@ int __keystone_destroy_enclave(unsigned int ueid)
   return 0;
 }
 
+/* Phase 8: resolve a userspace pid to its Linux satp value.
+ *
+ * Walks task_struct -> mm -> pgd, derives the satp register the kernel
+ * would load when scheduling this process, and hands it back to the
+ * caller.  Used by the monitor-rop host runner to pin the targeted
+ * daemon's address space when asking the SM for a CTR snapshot.
+ *
+ * Permission gate: CAP_SYS_PTRACE.  ptrace_may_access() would be the
+ * conventional check but it is not EXPORT_SYMBOL_GPL on stock 6.14
+ * RISC-V kernels.  Falling back to a capability check is sufficient
+ * for the demo (the host runner executes as root inside the Buildroot
+ * guest); a production deployment would either patch the kernel to
+ * export ptrace_may_access or roll its own equivalent. */
+int keystone_get_proc_satp(unsigned long data)
+{
+  struct keystone_ioctl_get_proc_satp *arg =
+    (struct keystone_ioctl_get_proc_satp *) data;
+  struct task_struct *task;
+  struct mm_struct   *mm;
+  unsigned long satp;
+
+  arg->satp = 0;
+
+  if (!capable(CAP_SYS_PTRACE))
+    return -EACCES;
+
+  rcu_read_lock();
+  task = pid_task(find_vpid(arg->pid), PIDTYPE_PID);
+  if (task)
+    get_task_struct(task);
+  rcu_read_unlock();
+  if (!task)
+    return -ESRCH;
+
+  mm = get_task_mm(task);
+  put_task_struct(task);
+  if (!mm)
+    return -ESRCH;     /* kernel thread / task has been reaped */
+
+  /* Sv39 mode (8 << 60), no ASID (most QEMU configs leave ASIDs at 0
+   * for user processes); PPN is the physical page number of pgd. */
+  satp = (8UL << 60) | (__pa(mm->pgd) >> PAGE_SHIFT);
+
+  mmput(mm);
+
+  arg->satp = (uint64_t)satp;
+  return 0;
+}
+
 int keystone_resume_enclave(unsigned long data)
 {
   struct sbiret ret;
@@ -258,6 +311,9 @@ long keystone_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
      * We didn't identified the exact problem, so we'll have these until we figure out */
     case KEYSTONE_IOC_UTM_INIT:
       ret = utm_init_ioctl(filep, (unsigned long) data);
+      break;
+    case KEYSTONE_IOC_GET_PROC_SATP:
+      ret = keystone_get_proc_satp((unsigned long) data);
       break;
     default:
       return -ENOSYS;

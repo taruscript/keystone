@@ -26,6 +26,12 @@
   _IOR(KEYSTONE_IOC_MAGIC, 0x06, struct keystone_ioctl_create_enclave)
 #define KEYSTONE_IOC_UTM_INIT \
   _IOR(KEYSTONE_IOC_MAGIC, 0x07, struct keystone_ioctl_create_enclave)
+/* Phase 8: resolve a userspace pid to its Linux satp value so the
+ * monitor host can ask the SM for snapshots tagged with that exact
+ * page table.  pid -> satp must run in kernel context because S-mode
+ * CSRs are not visible to U-mode. */
+#define KEYSTONE_IOC_GET_PROC_SATP \
+  _IOWR(KEYSTONE_IOC_MAGIC, 0x10, struct keystone_ioctl_get_proc_satp)
 
 #define RT_NOEXEC 0
 #define USER_NOEXEC 1
@@ -56,6 +62,13 @@ struct keystone_ioctl_run_enclave {
   uintptr_t eid;
   uintptr_t error;
   uintptr_t value;
+};
+
+/* Phase 8 */
+struct keystone_ioctl_get_proc_satp {
+  __u32 pid;          /* IN  */
+  __u32 reserved;
+  __u64 satp;         /* OUT, 0 on resolution failure */
 };
 
 #endif

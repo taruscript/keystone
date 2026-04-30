@@ -11,30 +11,34 @@
 
 #include "shared/eyrie_call.h"
 
-#define SYSCALL(which, arg0, arg1, arg2, arg3, arg4)           \
-  ({                                                           \
-    register uintptr_t a0 asm("a0") = (uintptr_t)(arg0);       \
-    register uintptr_t a1 asm("a1") = (uintptr_t)(arg1);       \
-    register uintptr_t a2 asm("a2") = (uintptr_t)(arg2);       \
-    register uintptr_t a3 asm("a3") = (uintptr_t)(arg3);       \
-    register uintptr_t a4 asm("a4") = (uintptr_t)(arg4);       \
-    register uintptr_t a7 asm("a7") = (uintptr_t)(which);      \
-    asm volatile("ecall"                                       \
-                 : "+r"(a0)                                    \
-                 : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a7) \
-                 : "memory");                                  \
-    a0;                                                        \
+#define SYSCALL(which, arg0, arg1, arg2, arg3, arg4, arg5)           \
+  ({                                                                 \
+    register uintptr_t a0 asm("a0") = (uintptr_t)(arg0);             \
+    register uintptr_t a1 asm("a1") = (uintptr_t)(arg1);             \
+    register uintptr_t a2 asm("a2") = (uintptr_t)(arg2);             \
+    register uintptr_t a3 asm("a3") = (uintptr_t)(arg3);             \
+    register uintptr_t a4 asm("a4") = (uintptr_t)(arg4);             \
+    register uintptr_t a5 asm("a5") = (uintptr_t)(arg5);             \
+    register uintptr_t a7 asm("a7") = (uintptr_t)(which);             \
+    asm volatile("ecall"                                             \
+                 : "+r"(a0)                                          \
+                 : "r"(a1), "r"(a2), "r"(a3), "r"(a4), "r"(a5),      \
+                   "r"(a7)                                           \
+                 : "memory");                                        \
+    a0;                                                              \
   })
 
-#define SYSCALL_0(which) SYSCALL(which, 0, 0, 0, 0, 0)
-#define SYSCALL_1(which, arg0) SYSCALL(which, arg0, 0, 0, 0, 0)
-#define SYSCALL_2(which, arg0, arg1) SYSCALL(which, arg0, arg1, 0, 0, 0)
+#define SYSCALL_0(which) SYSCALL(which, 0, 0, 0, 0, 0, 0)
+#define SYSCALL_1(which, arg0) SYSCALL(which, arg0, 0, 0, 0, 0, 0)
+#define SYSCALL_2(which, arg0, arg1) SYSCALL(which, arg0, arg1, 0, 0, 0, 0)
 #define SYSCALL_3(which, arg0, arg1, arg2) \
-  SYSCALL(which, arg0, arg1, arg2, 0, 0)
+  SYSCALL(which, arg0, arg1, arg2, 0, 0, 0)
 #define SYSCALL_4(which, arg0, arg1, arg2, arg3) \
-  SYSCALL(which, arg0, arg1, arg2, arg3, 0)
+  SYSCALL(which, arg0, arg1, arg2, arg3, 0, 0)
 #define SYSCALL_5(which, arg0, arg1, arg2, arg3, arg4) \
-  SYSCALL(which, arg0, arg1, arg2, arg3, arg4)
+  SYSCALL(which, arg0, arg1, arg2, arg3, arg4, 0)
+#define SYSCALL_6(which, arg0, arg1, arg2, arg3, arg4, arg5) \
+  SYSCALL(which, arg0, arg1, arg2, arg3, arg4, arg5)
 
 int
 copy_from_shared(void* dst, uintptr_t offset, size_t data_len);
@@ -62,14 +66,15 @@ get_sealing_key(
 int
 get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count);
 
-/* Phase 7: copy the most recent SM-ring snapshot whose entries[].from
- * lies in [range_lo, range_hi).  *out_found receives 0/1.  Lets the
- * monitor enclave grab a frame the targeted process actually generated
- * rather than whatever the trap-entry hook captured most recently. */
+/* Phase 7+8: copy a SM-ring snapshot matching the caller-supplied
+ * filter.  When target_satp != 0 (Phase 8 path) only snapshots tagged
+ * with that exact satp are returned; when 0, the SM falls back to a
+ * heuristic range/depth filter.  Range [range_lo, range_hi) is
+ * always cross-checked.  *out_found receives 0/1. */
 int
 get_ctr_snapshot_by_range(void *dest, size_t dest_size,
                             uintptr_t range_lo, uintptr_t range_hi,
-                            size_t *out_found);
+                            size_t *out_found, uintptr_t target_satp);
 
 /* Step C: ask the SM to simulate a CTR-config tamper attempt.  Available
  * only when the SM was built with KEYSTONE_DEBUG_TAMPER_SIM=1; production

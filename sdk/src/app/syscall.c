@@ -45,9 +45,9 @@ get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count) {
 int
 get_ctr_snapshot_by_range(void *dest, size_t dest_size,
                             uintptr_t range_lo, uintptr_t range_hi,
-                            size_t *out_found) {
-  return SYSCALL_5(RUNTIME_SYSCALL_GET_CTR_SNAPSHOT_BY_RANGE,
-      dest, dest_size, range_lo, range_hi, out_found);
+                            size_t *out_found, uintptr_t target_satp) {
+  return SYSCALL_6(RUNTIME_SYSCALL_GET_CTR_SNAPSHOT_BY_RANGE,
+      dest, dest_size, range_lo, range_hi, out_found, target_satp);
 }
 
 /* see syscall.h */
