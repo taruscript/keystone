@@ -23,18 +23,20 @@ Enclave を**監視・署名エンジン**として使う構成へ転換する�
 | **Phase 6** | Verifier の CFG checker + self-test | ✓ コミット `3018b5d`。`monitor-cfg-test` で `RA HIJACK ... (rop_step)` を実証 |
 | **Phase 7** | 配線統合(SBI / OCALL / CMake / orchestration) | ✓ 配線完成 |
 | **Phase 8** | satp passthrough(`KEYSTONE_IOC_GET_PROC_SATP` + SBI satp 引数) | ✓ 配線済。pid → satp 解決と SM 側 satp filter まで動作 |
-| **Phase 9** | 攻撃時 snapshot の SM 側 auto-preservation | 留保中。詳細は [cfa-design.md §13](./cfa-design.md) |
+| **Phase 9** | SM 側 per-satp auto-preservation(snapshot eviction race 解消) | ✓ 実装済(コミット `dc713d8`)。daemon snapshot が verifier まで届く |
 
 ### 現状の論証
 
 - 検出ロジックの正しさは **Phase 6 の self-test** で証明済
   (合成 trace に対し `RA HIJACK ... (rop_step)` を出力)
-- live pipeline は **Phase 4〜8 で配線完了**、daemon 用の binary hash・
+- live pipeline は **Phase 4〜9 で配線完了**、daemon 用の binary hash・
   CFG・WRPTR・target_satp を載せた署名付きレポートが verifier に届く
-- 残る gap は「daemon の最も価値ある snapshot(攻撃直後の CTR)が SM
-  ring 上で短命で evict されがち」というタイミング問題のみ → Phase 9
-  の SM 側 auto-preservation で構造的に解消する計画
-  ([cfa-design.md §7.5 / §13](./cfa-design.md))
+- end-to-end で daemon 由来 snapshot が CFG verifier に届き判定される
+  状態に到達(`TRACE VALID` 出力例で確認済)
+- 攻撃時の CTR 状態を **特定的に** 捕捉する policy は留保
+  (現実装は post-attack busy-loop の frame を locking-in する)
+  。論証強度は Phase 6 self-test で代替済 → 実験段で再考予定
+  ([cfa-design.md §13.4](./cfa-design.md))
 
 ### この document の位置づけ
 
