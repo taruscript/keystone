@@ -90,6 +90,21 @@ unsigned long sbi_sm_get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
 #endif
 }
 
+unsigned long sbi_sm_get_ctr_snapshot_by_range(uintptr_t dest,
+                                                 uintptr_t dest_size,
+                                                 uintptr_t range_lo,
+                                                 uintptr_t range_hi,
+                                                 unsigned long *out_found)
+{
+#ifdef KEYSTONE_CTR_ENABLED
+  return get_ctr_snapshot_by_range(dest, dest_size, range_lo, range_hi,
+                                     out_found, cpu_get_enclave_id());
+#else
+  if (out_found) *out_found = 0;
+  return SBI_ERR_SM_NOT_IMPLEMENTED;
+#endif
+}
+
 /* Phase 2-5 / Step C: simulate a CTR-config tamper attempt and capture the
  * resulting drift via a snapshot.  Compiled in only with
  * KEYSTONE_DEBUG_TAMPER_SIM=1 so production firmware never carries the

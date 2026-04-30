@@ -31,6 +31,10 @@ sbi_get_sealing_key(uintptr_t key_struct, uintptr_t key_ident, uintptr_t len);
 uintptr_t
 sbi_get_ctr_snapshots(void *dest, uintptr_t dest_size, uintptr_t *out_count);
 uintptr_t
+sbi_get_ctr_snapshot_by_range(void *dest, uintptr_t dest_size,
+                                uintptr_t range_lo, uintptr_t range_hi,
+                                uintptr_t *out_found);
+uintptr_t
 sbi_tamper_sim(void);
 
 #endif

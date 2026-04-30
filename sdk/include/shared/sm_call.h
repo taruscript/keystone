@@ -28,8 +28,9 @@
 #define SBI_SM_GET_SEALING_KEY   3003
 #define SBI_SM_STOP_ENCLAVE      3004
 #define SBI_SM_EXIT_ENCLAVE      3006
-#define SBI_SM_GET_CTR_SNAPSHOTS 3007
-#define SBI_SM_TAMPER_SIM        3008  /* debug: KEYSTONE_DEBUG_TAMPER_SIM */
+#define SBI_SM_GET_CTR_SNAPSHOTS          3007
+#define SBI_SM_TAMPER_SIM                 3008  /* debug: KEYSTONE_DEBUG_TAMPER_SIM */
+#define SBI_SM_GET_CTR_SNAPSHOT_BY_RANGE  3009
 #define FID_RANGE_ENCLAVE        3999
 
 /* 4000-4999 are experimental */

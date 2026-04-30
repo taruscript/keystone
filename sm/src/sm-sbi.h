@@ -43,6 +43,11 @@ sbi_sm_get_ctr_snapshots(uintptr_t dest, uintptr_t dest_size,
                           unsigned long *out_count);
 
 unsigned long
+sbi_sm_get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
+                                   uintptr_t range_lo, uintptr_t range_hi,
+                                   unsigned long *out_found);
+
+unsigned long
 sbi_sm_tamper_sim(void);
 
 #endif

@@ -104,3 +104,25 @@ sbi_get_ctr_snapshots(void *dest, uintptr_t dest_size, uintptr_t *out_count) {
     *out_count = a1;
   return a0;
 }
+
+/* Phase 7: range-filtered snapshot fetch.  Asks the SM for the most
+ * recent snapshot whose entries[].from intersects [range_lo, range_hi).
+ * Returns 1 in *out_found when a match is copied, 0 otherwise. */
+uintptr_t
+sbi_get_ctr_snapshot_by_range(void *dest, uintptr_t dest_size,
+                                uintptr_t range_lo, uintptr_t range_hi,
+                                uintptr_t *out_found) {
+  register uintptr_t a0 __asm__("a0") = (uintptr_t)dest;
+  register uintptr_t a1 __asm__("a1") = (uintptr_t)dest_size;
+  register uintptr_t a2 __asm__("a2") = (uintptr_t)range_lo;
+  register uintptr_t a3 __asm__("a3") = (uintptr_t)range_hi;
+  register uintptr_t a6 __asm__("a6") = SBI_SM_GET_CTR_SNAPSHOT_BY_RANGE;
+  register uintptr_t a7 __asm__("a7") = SBI_EXT_EXPERIMENTAL_KEYSTONE_ENCLAVE;
+  __asm__ volatile("ecall"
+                   : "+r"(a0), "+r"(a1)
+                   : "r"(a2), "r"(a3), "r"(a6), "r"(a7)
+                   : "memory");
+  if (out_found)
+    *out_found = a1;
+  return a0;
+}

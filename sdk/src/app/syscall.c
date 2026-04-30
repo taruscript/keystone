@@ -43,6 +43,15 @@ get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count) {
 
 /* see syscall.h */
 int
+get_ctr_snapshot_by_range(void *dest, size_t dest_size,
+                            uintptr_t range_lo, uintptr_t range_hi,
+                            size_t *out_found) {
+  return SYSCALL_5(RUNTIME_SYSCALL_GET_CTR_SNAPSHOT_BY_RANGE,
+      dest, dest_size, range_lo, range_hi, out_found);
+}
+
+/* see syscall.h */
+int
 tamper_sim(void) {
   return SYSCALL_0(RUNTIME_SYSCALL_TAMPER_SIM);
 }

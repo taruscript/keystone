@@ -89,6 +89,11 @@ static int sbi_ecall_keystone_enclave_handler(unsigned long extid, unsigned long
     case SBI_SM_GET_CTR_SNAPSHOTS:
       retval = sbi_sm_get_ctr_snapshots(regs->a0, regs->a1, out_val);
       break;
+    case SBI_SM_GET_CTR_SNAPSHOT_BY_RANGE:
+      retval = sbi_sm_get_ctr_snapshot_by_range(regs->a0, regs->a1,
+                                                  regs->a2, regs->a3,
+                                                  out_val);
+      break;
     case SBI_SM_TAMPER_SIM:
       retval = sbi_sm_tamper_sim();
       break;

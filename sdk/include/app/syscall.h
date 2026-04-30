@@ -62,6 +62,15 @@ get_sealing_key(
 int
 get_ctr_snapshots(void *dest, size_t dest_size, size_t *out_count);
 
+/* Phase 7: copy the most recent SM-ring snapshot whose entries[].from
+ * lies in [range_lo, range_hi).  *out_found receives 0/1.  Lets the
+ * monitor enclave grab a frame the targeted process actually generated
+ * rather than whatever the trap-entry hook captured most recently. */
+int
+get_ctr_snapshot_by_range(void *dest, size_t dest_size,
+                            uintptr_t range_lo, uintptr_t range_hi,
+                            size_t *out_found);
+
 /* Step C: ask the SM to simulate a CTR-config tamper attempt.  Available
  * only when the SM was built with KEYSTONE_DEBUG_TAMPER_SIM=1; production
  * builds return SBI_ERR_SM_NOT_IMPLEMENTED, which the caller can ignore.

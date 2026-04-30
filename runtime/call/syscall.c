@@ -244,6 +244,31 @@ void handle_syscall(struct encl_ctx* ctx)
     }
     break;
 
+  case(RUNTIME_SYSCALL_GET_CTR_SNAPSHOT_BY_RANGE):;
+    /* Phase 7: ask the SM for the most recent snapshot whose
+     * entries[].from address falls in [arg2, arg3).
+     * arg0 = user-space destination (one snapshot)
+     * arg1 = destination buffer size
+     * arg2 = range_lo
+     * arg3 = range_hi
+     * arg4 = optional user-space pointer to receive 0/1 (found). */
+    {
+      uintptr_t found = 0;
+      ret = sbi_get_ctr_snapshot_by_range(rt_snapshot_buffer,
+                                            sizeof(rt_snapshot_buffer),
+                                            arg2, arg3, &found);
+      if (!ret && found) {
+        size_t copy_bytes = sizeof(struct ctr_snapshot);
+        if (copy_bytes > arg1)
+          copy_bytes = arg1;
+        copy_to_user((void *)arg0, rt_snapshot_buffer, copy_bytes);
+      }
+      if (arg4) {
+        copy_to_user((void *)arg4, &found, sizeof(found));
+      }
+    }
+    break;
+
 
 #ifdef USE_LINUX_SYSCALL
   case(SYS_clock_gettime):

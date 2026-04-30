@@ -769,6 +769,98 @@ unlock:
   spin_unlock(&encl_lock);
   return ret;
 }
+
+/* Phase 7: copy the most recent snapshot whose entries[] reference the
+ * caller-supplied PC range AND whose satp differs from the calling
+ * enclave's own satp.  The satp filter matters because the monitor
+ * eapp and the targeted daemon often link at overlapping low VA ranges
+ * (both start near 0x10000), so a pure address-range filter would let
+ * the eapp's own startup branches masquerade as the daemon's.  Excluding
+ * snapshots tagged with the eapp's satp at sample time keeps us looking
+ * at the right address space.
+ *
+ * Walks the ring backwards from the head, scanning each non-empty slot
+ * for any entry whose `from` address falls in [range_lo, range_hi).
+ * Returns the first match copied into *dest.  Sets *out_found to 1 on
+ * hit, 0 otherwise.  Range is inclusive-exclusive. */
+unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
+                                          uintptr_t range_lo, uintptr_t range_hi,
+                                          unsigned long *out_found,
+                                          enclave_id eid)
+{
+  int valid;
+  uint32_t head;
+  unsigned long ret = SBI_ERR_SM_ENCLAVE_SUCCESS;
+  uint64_t self_satp;
+
+  if (out_found == NULL)
+    return SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+  *out_found = 0;
+
+  if (dest_size < sizeof(struct ctr_snapshot))
+    return SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+
+  if (range_hi <= range_lo)
+    return SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+
+  /* Snapshot satp at SBI entry: this is the calling eapp's page table.
+   * Captured here so we don't need a per-enclave satp cache. */
+  self_satp = (uint64_t)csr_read(CSR_SATP);
+
+  spin_lock(&encl_lock);
+  valid = (ENCLAVE_EXISTS(eid) && enclaves[eid].state >= FRESH);
+  if (!valid) {
+    ret = SBI_ERR_SM_ENCLAVE_NOT_INITIALIZED;
+    goto unlock;
+  }
+
+  head = ctr_snapshot_head();
+
+  /* Walk the ring oldest-first.  The daemon being attested ran SECONDS
+   * before the monitor enclave loads, so by the time the eapp invokes
+   * this SBI the daemon's snapshots are at the BACK of the ring while
+   * the front holds enclave-bootstrap traces.  Searching from the
+   * oldest end finds daemon-era frames before they get crowded out by
+   * later candidates with overlapping address ranges (the loader and
+   * the runtime both link near 0x10000 just like the daemon does). */
+  for (uint32_t i = 0; i < CTR_SNAPSHOT_RING_LEN; i++) {
+    uint32_t idx = (head + i) % CTR_SNAPSHOT_RING_LEN;
+    const struct ctr_snapshot *s = ctr_snapshot_get(idx);
+
+    if (s->mtime == 0)
+      continue;       /* unused slot -- skip and keep looking forward */
+    if (s->depth < 16u)
+      continue;       /* tiny windows are usually enclave bootstrap or
+                         a kernel ecall handler -- not the long
+                         branch-stream the targeted daemon produces
+                         when it's actively running user code */
+    if (s->satp == self_satp)
+      continue;       /* eapp's own startup branches -- not what we want */
+
+    /* Score: count entries whose `from` falls in the target range.
+     * We require strictly more than half so a stray loader frame whose
+     * one branch happens to land in the daemon's range cannot pass. */
+    uint32_t hits = 0;
+    for (uint32_t k = 0; k < s->depth; k++) {
+      uint64_t from = s->entries[k].from;
+      if (from >= (uint64_t)range_lo && from < (uint64_t)range_hi)
+        hits++;
+    }
+    if (hits * 2u <= s->depth)
+      continue;       /* not predominantly the daemon */
+
+    if (copy_from_sm(dest, (void *)s, sizeof(*s))) {
+      ret = SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+      goto unlock;
+    }
+    *out_found = 1;
+    break;
+  }
+
+unlock:
+  spin_unlock(&encl_lock);
+  return ret;
+}
 #endif /* KEYSTONE_CTR_ENABLED */
 
 unsigned long get_sealing_key(uintptr_t sealing_key, uintptr_t key_ident,
