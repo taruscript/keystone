@@ -20,6 +20,7 @@
 #define SBI_SM_DESTROY_ENCLAVE   2002
 #define SBI_SM_RUN_ENCLAVE       2003
 #define SBI_SM_RESUME_ENCLAVE    2005
+#define SBI_SM_CTR_WATCH_REGISTER 2010 /* Phase 10: register a daemon satp */
 #define FID_RANGE_HOST           2999
 
 /* 3000-3999 are called by enclave */

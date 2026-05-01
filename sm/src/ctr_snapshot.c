@@ -45,86 +45,130 @@ static uint32_t            s_last_alert = CTR_SNAPSHOT_NO_ALERT;
 static struct ctr_snapshot s_alert_evidence;
 static int                 s_alert_evidence_valid;
 
-/* Phase 9: per-satp preservation for non-enclave (Linux kernel /
- * userspace) snapshots.  Holds the deepest snapshot ever captured for
- * each of up to CTR_NONENCL_PRESERVE_SLOTS distinct satps.
+/* Phase 10: explicit watch list + per-satp preserve buffer.
  *
- * Why "deepest" rather than "latest": CTR is a 256-entry ring filled
- * by HW between traps.  When a process is hit by a ROP attack, the
- * trap that follows the gadget chain captures a snapshot whose CTR
- * is FULL of gadget-chain RETURNs (depth ~24-256).  After the attack
- * the process either sleeps or runs ordinary code, producing snapshots
- * with tiny depth (a handful of branches between syscalls).  Locking
- * in the deepest snapshot per satp keeps attack-rich frames safe
- * against being overwritten by quieter follow-up samples.
+ * Replaces Phase 9's "preserve any non-enclave satp" implicit policy.
+ * The orchestration script registers the daemon's satp via
+ * KEYSTONE_IOC_GET_PROC_SATP -> SBI_SM_CTR_WATCH_REGISTER (the ioctl
+ * does the SBI as a side effect), and only then does ctr_snapshot_take
+ * pay the cost of reading 256 CTR entries on traps for that satp.
  *
- * Why STRICT > rather than >=: a daemon producing many same-depth
- * idle snapshots (tight syscall loop, full CTR) would otherwise
- * trigger a 6 KiB sbi_memcpy on EVERY trap.  At kHz trap rates that
- * starves the boot path -- the kernel never gets enough M-mode time
- * to reach its first console write.  Using > instead means the first
- * full-depth snapshot wins and subsequent same-depth frames bypass
- * the copy entirely.
+ * Two reasons for the explicit list:
  *
- * Slot count: 1 * sizeof(ctr_snapshot) ~= 6 KiB.  Larger numbers
- * risk overrunning the SM region (firmware must fit below 0x801ff000
- * where the sanctum keys live, and the kernel payload sits at
- * 0x80200000).  One slot is enough for the live demo because we
- * attest a single daemon at a time. */
-#define CTR_NONENCL_PRESERVE_SLOTS  1
-static struct {
-  int                 valid;
-  struct ctr_snapshot snap;
-} s_nonencl[CTR_NONENCL_PRESERVE_SLOTS];
+ * 1. boot-path latency.  Reading 256 CTR entries on every trap (kHz
+ *    rate while the kernel is hot) costs ~1024 indirect CSR ops per
+ *    trap.  When neither the calling enclave nor any watched daemon
+ *    is on the hart we skip that loop entirely and just write
+ *    SCTRSTATUS=0, which is essentially free.  Phase 9 ran the full
+ *    loop on every trap and survived only because of the strict-`>`
+ *    memcpy gate; this design removes the cost up front.
+ *
+ * 2. attack-frame retention.  Phase 9's deepest-wins-globally was
+ *    open to interference: the FIRST depth=256 frame for any
+ *    non-enclave satp won the slot, and that was usually libc init
+ *    of the daemon itself (pre-attack).  An explicit list fixes the
+ *    cost only to the satp(s) we genuinely want to attest, so an
+ *    operator using the orchestration script gets deterministic
+ *    behaviour for the daemon while everything else stays cheap.
+ *
+ * Slot counts:
+ *   CTR_WATCH_MAX = 2 satps watchable simultaneously
+ *   K = 1 deepest frame per satp (Phase 9 semantics, strict-`>` so
+ *       same-depth busy-loop frames do not retrigger memcpy)
+ *
+ * Total preservation buffer: 2 * sizeof(ctr_snapshot) ~= 12 KiB.
+ * That sits comfortably inside the firmware-region budget below the
+ * sanctum keys at 0x801ff000 and the kernel payload at 0x80200000. */
+#define CTR_WATCH_MAX  2
 
-static void preserve_nonencl_snapshot(const struct ctr_snapshot *src)
+struct watch_slot {
+  int                 valid;          /* satp registered for watching   */
+  uint64_t            satp;           /* the satp being watched         */
+  int                 frame_valid;    /* a snapshot is held in `frame`  */
+  struct ctr_snapshot frame;          /* deepest snapshot seen so far   */
+};
+static struct watch_slot s_watch[CTR_WATCH_MAX];
+
+/* Bits [0..43] of satp -- the page-table PPN.  We compare watched
+ * satps by PPN only because the driver constructs an Sv39-shaped
+ * value (mode=8, asid=0) from mm->pgd while Linux actually loads the
+ * page-table register in Sv48 mode with an allocated ASID.  Mode and
+ * ASID bits differ but PPN uniquely identifies the page table for
+ * the purposes of attestation. */
+#define SATP_PPN_MASK 0xfffffffffffULL
+
+/* Find the watch slot covering this satp's PPN, NULL if not registered. */
+static struct watch_slot *watch_lookup(uint64_t satp)
+{
+  uint64_t ppn = satp & SATP_PPN_MASK;
+  for (uint32_t i = 0; i < CTR_WATCH_MAX; i++)
+    if (s_watch[i].valid && (s_watch[i].satp & SATP_PPN_MASK) == ppn)
+      return &s_watch[i];
+  return (struct watch_slot *)0;
+}
+
+int ctr_snapshot_watch_register(uint64_t satp)
+{
+  if (satp == 0)
+    return -1;
+
+  /* Already registered: idempotent. */
+  if (watch_lookup(satp))
+    return 0;
+
+  /* Pick an empty slot, or evict the oldest by overwriting slot 0
+   * (LRU is overkill for the demo; the orchestration registers a
+   * single daemon at a time and CTR_WATCH_MAX=2 leaves headroom). */
+  for (uint32_t i = 0; i < CTR_WATCH_MAX; i++) {
+    if (!s_watch[i].valid) {
+      s_watch[i].valid       = 1;
+      s_watch[i].satp        = satp;
+      s_watch[i].frame_valid = 0;
+      return 0;
+    }
+  }
+
+  /* Full: rotate slot 0 to make room. */
+  s_watch[0].valid       = 1;
+  s_watch[0].satp        = satp;
+  s_watch[0].frame_valid = 0;
+  return 0;
+}
+
+int ctr_snapshot_watch_unregister(uint64_t satp)
+{
+  struct watch_slot *w = watch_lookup(satp);
+  if (!w) return -1;
+  w->valid       = 0;
+  w->satp        = 0;
+  w->frame_valid = 0;
+  return 0;
+}
+
+/* Update the per-satp preserved frame for a watched satp. */
+static void preserve_watched_snapshot(struct watch_slot *w,
+                                       const struct ctr_snapshot *src)
 {
   if (src->depth == 0)
-    return;       /* nothing useful in this snapshot */
+    return;       /* empty trap window, ignore */
 
-  /* Update existing slot for this satp; only overwrite when the new
-   * snapshot is STRICTLY deeper than what we already kept.  The strict
-   * comparison is important: a daemon producing many same-depth idle
-   * snapshots (e.g. tight syscall loop) would otherwise trigger a full
-   * 6 KiB memcpy on every trap and starve the boot path. */
-  for (uint32_t i = 0; i < CTR_NONENCL_PRESERVE_SLOTS; i++) {
-    if (s_nonencl[i].valid && s_nonencl[i].snap.satp == src->satp) {
-      if (src->depth > s_nonencl[i].snap.depth)
-        sbi_memcpy(&s_nonencl[i].snap, src, sizeof(*src));
-      return;
-    }
+  /* Strict-greater overwrite: a daemon producing many same-depth
+   * frames (busy syscall loop, CTR full) would otherwise trigger
+   * a 6 KiB memcpy on every trap.  Locking in the first deepest
+   * frame keeps the cost paid once per satp. */
+  if (!w->frame_valid || src->depth > w->frame.depth) {
+    sbi_memcpy(&w->frame, src, sizeof(*src));
+    w->frame_valid = 1;
   }
-
-  /* Use an empty slot if any. */
-  for (uint32_t i = 0; i < CTR_NONENCL_PRESERVE_SLOTS; i++) {
-    if (!s_nonencl[i].valid) {
-      sbi_memcpy(&s_nonencl[i].snap, src, sizeof(*src));
-      s_nonencl[i].valid = 1;
-      return;
-    }
-  }
-
-  /* All slots used: evict the shallowest, but only when the candidate
-   * is strictly deeper -- same depth snapshots churn the cache without
-   * adding information. */
-  uint32_t evict = 0;
-  for (uint32_t i = 1; i < CTR_NONENCL_PRESERVE_SLOTS; i++) {
-    if (s_nonencl[i].snap.depth < s_nonencl[evict].snap.depth)
-      evict = i;
-  }
-  if (src->depth > s_nonencl[evict].snap.depth)
-    sbi_memcpy(&s_nonencl[evict].snap, src, sizeof(*src));
 }
 
 const struct ctr_snapshot *
 ctr_snapshot_get_preserved_for_satp(uint64_t satp)
 {
   if (satp == 0) return (const struct ctr_snapshot *)0;
-  for (uint32_t i = 0; i < CTR_NONENCL_PRESERVE_SLOTS; i++) {
-    if (s_nonencl[i].valid && s_nonencl[i].snap.satp == satp)
-      return &s_nonencl[i].snap;
-  }
-  return (const struct ctr_snapshot *)0;
+  struct watch_slot *w = watch_lookup(satp);
+  if (!w || !w->frame_valid) return (const struct ctr_snapshot *)0;
+  return &w->frame;
 }
 
 /* Read one CTR entry through SISELECT/SIREG{,2,3}.  Mirrors the helper
@@ -169,6 +213,37 @@ static uint32_t snapshot_check_baseline(void)
 
 void ctr_snapshot_take(void)
 {
+  /* Phase 10: triage on every trap.  Three reasons to do the FULL
+   * snapshot path (read 256 CTR entries, fill a ring slot, run the
+   * preservation logic):
+   *
+   *   1. enclave context — keep tracking what the eapp/runtime does
+   *      so future per-enclave attestations can use it.
+   *   2. tamper drift — baseline_check is cheap (3 CSRs) and we want
+   *      to surface SCTRCTL/SCTRDEPTH/MSTATEEN drift wherever it
+   *      happens, not just inside watched satps.
+   *   3. watched satp — the orchestration explicitly registered this
+   *      satp via SBI; the daemon is what the operator wants to
+   *      attest, so the cost is justified.
+   *
+   * Every other trap (kernel running, idle hart, sshd doing its
+   * thing, etc.) skips the entry-read loop entirely and just resets
+   * SCTRSTATUS, keeping the SM out of the boot-critical path. */
+  uint64_t cur_satp     = csr_read(CSR_SATP);
+  uint32_t alert_flags  = snapshot_check_baseline();
+  int      is_enclave   = cpu_is_enclave_context();
+  struct watch_slot *w  = is_enclave ? (struct watch_slot *)0
+                                      : watch_lookup(cur_satp);
+  int      need_full    = is_enclave || w || (alert_flags != CTR_ALERT_NONE);
+
+  if (!need_full) {
+    /* Fast path: discard the current CTR window and return.  This
+     * is the common case during normal Linux operation. */
+    csr_write(CSR_SCTRSTATUS, 0);
+    return;
+  }
+
+  /* Slow path: assemble a full snapshot. */
   struct ctr_snapshot *slot = &s_ring[s_head];
   uint32_t depth = 0;
   uint32_t i;
@@ -181,8 +256,8 @@ void ctr_snapshot_take(void)
 
   sbi_memset(slot, 0, sizeof(*slot));
   slot->mtime       = sbi_timer_value();
-  slot->satp        = csr_read(CSR_SATP);
-  slot->alert_flags = snapshot_check_baseline();
+  slot->satp        = cur_satp;
+  slot->alert_flags = alert_flags;
   /* WRPTR snapshot must come before we reset SCTRSTATUS below.
    * The verifier needs this to reorder entries[] into time order
    * (CTR is a HW ring, so storage index != arrival order). */
@@ -196,11 +271,6 @@ void ctr_snapshot_take(void)
   }
   slot->depth = depth;
 
-  /* Phase 4: heuristic ROP detection (near_run >= 5 RETURNs from
-   * tight source PCs) was removed.  Detection is now the verifier's
-   * job -- it walks the trace against vendor-supplied CFG.  The SM's
-   * remaining alert_flags surface only HW tampering of CTR config. */
-
   /* Reset CTRSTATUS so the next sample window starts at index 0.  We
    * don't wipe entry storage -- the HW will overwrite from the head on
    * the next branch, which is cheaper than 256 indirect writes. */
@@ -208,25 +278,17 @@ void ctr_snapshot_take(void)
 
   /* Remember the slot if it tripped a drift alert so consumers can fetch
    * it even after many newer snapshots have buried it in the ring. */
-  if (slot->alert_flags != CTR_ALERT_NONE) {
+  if (alert_flags != CTR_ALERT_NONE) {
     s_last_alert = s_head;
-    /* COPY the alert-bearing snapshot into the preserved-evidence
-     * buffer.  Without this, kHz-level trap turnover wraps the ring
-     * faster than the host orchestration script can drive monitor-rop
-     * to read it -- the slot would be overwritten with non-alert
-     * content long before the enclave query arrives. */
     sbi_memcpy(&s_alert_evidence, slot, sizeof(*slot));
     s_alert_evidence_valid = 1;
   }
 
-  /* Phase 9: preserve non-enclave snapshots per-satp so monitor enclaves
-   * can later request a daemon's frame by satp without racing the ring's
-   * kHz rotation.  We tag enclave context here via cpu_is_enclave_context()
-   * rather than checking satp value -- the SM authoritatively knows when
-   * an enclave is on this hart and the test is robust against future
-   * enclave page-table reuse. */
-  if (!cpu_is_enclave_context())
-    preserve_nonencl_snapshot(slot);
+  /* Phase 10: preserve into the per-satp watch slot if this trap is
+   * for a registered satp.  Strict-`>` policy is unchanged from
+   * Phase 9 so a busy-loop daemon does not retrigger memcpy. */
+  if (w)
+    preserve_watched_snapshot(w, slot);
 
   s_head = (s_head + 1u) % CTR_SNAPSHOT_RING_LEN;
 }

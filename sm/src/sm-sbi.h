@@ -49,6 +49,9 @@ sbi_sm_get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
                                    unsigned long *out_found);
 
 unsigned long
+sbi_sm_ctr_watch_register(uintptr_t satp);
+
+unsigned long
 sbi_sm_tamper_sim(void);
 
 #endif

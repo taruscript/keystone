@@ -15,4 +15,10 @@ struct sbiret sbi_sm_destroy_enclave(unsigned long eid);
 struct sbiret sbi_sm_run_enclave(unsigned long eid);
 struct sbiret sbi_sm_resume_enclave(unsigned long eid);
 
+/* Phase 10: tell the SM to spend its per-trap CSR cost on this satp.
+ * Issued by keystone_get_proc_satp() as a side effect so the orchestration
+ * pipeline (host runner -> ioctl -> driver -> SBI -> SM) can register a
+ * daemon's address space without an extra round-trip. */
+struct sbiret sbi_sm_ctr_watch_register(unsigned long satp);
+
 #endif

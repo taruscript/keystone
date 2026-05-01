@@ -243,6 +243,19 @@ int keystone_get_proc_satp(unsigned long data)
   mmput(mm);
 
   arg->satp = (uint64_t)satp;
+
+  /* Phase 10 side effect: the orchestration only resolves a satp when
+   * it intends to attest the corresponding process, so use this call
+   * as the registration point for the SM-side watch list.  The SM
+   * ignores satp == 0 and treats double-registration as a no-op, so a
+   * failure here is non-fatal and we log+continue rather than refuse
+   * the ioctl. */
+  {
+    struct sbiret ret = sbi_sm_ctr_watch_register((unsigned long)satp);
+    if (ret.error)
+      keystone_warn("sbi_sm_ctr_watch_register(0x%lx) returned %ld\n",
+                     (unsigned long)satp, ret.error);
+  }
   return 0;
 }
 

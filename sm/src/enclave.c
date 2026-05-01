@@ -876,10 +876,15 @@ unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
       continue;
 
     if (target_satp != 0) {
-      /* Phase 8: hard match on satp.  No depth threshold here -- even
-       * a tiny window from the daemon is preferable to whatever else
-       * happens to be in the ring. */
-      if (s->satp != target_satp)
+      /* Phase 8/10: hard match on satp PPN.  We compare on the low
+       * 44 bits because the driver constructs an Sv39 satp (mode=8,
+       * asid=0) from mm->pgd while Linux loads the actual register
+       * in Sv48 mode with an allocated ASID -- modes and ASID bits
+       * differ but PPN uniquely identifies the page table.  No depth
+       * threshold here: even a tiny window from the daemon is more
+       * useful than whatever else happens to be in the ring. */
+      const uint64_t SATP_PPN_MASK = 0xfffffffffffULL;
+      if ((s->satp & SATP_PPN_MASK) != ((uint64_t)target_satp & SATP_PPN_MASK))
         continue;
     } else {
       /* Phase 7 heuristic mode: exclude the calling eapp's own startup
