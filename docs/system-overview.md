@@ -407,7 +407,9 @@ struct binary_info {
 ## 8. 関連ドキュメント
 
 - **Ssctr の前提知識**: [`ssctr-primer.md`](./ssctr-primer.md)
-  (CSR 群、entry の読み方、WRPTR、Smstateen 連携、分岐 type 16 種)
+  (CSR 群、entry の読み方、WRPTR、分岐 type 16 種、Smstateen 連携、
+  **「per-hart で per-process ではない」というスコープ問題と本研究の
+  per-trap snapshot + satp tagging による解決法 §6**)
 - 設計の歴史と詳細: [`cfa-design.md`](./cfa-design.md)
 - Phase 1〜3 + C + D の前史: [`untrusted-rop-design.md`](./untrusted-rop-design.md)
 - demo 単体の使い方: [`../examples/untrusted-rop/README.md`](../examples/untrusted-rop/README.md)

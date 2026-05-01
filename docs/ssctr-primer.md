@@ -155,7 +155,80 @@ trap 以降の U-mode 分岐だけ」を毎回新鮮な window で取得でき�
 ようにしている(`ctr_snapshot.c::ctr_snapshot_take` 末尾の
 `csr_write(CSR_SCTRSTATUS, 0)`)。
 
-## 6. Smstateen との連携 — M-mode 専有
+## 6. スコープ — per-hart, per-process view は software が作る
+
+これは多くの読者にとって直観に反する重要な区別なので明示しておく:
+**Ssctr の CTR ring は per-hart(CPU コアごとに 1 つ)**で、
+**per-process ではない**。つまり naive に CTR を読むだけでは、A
+プロセスの分岐と B プロセスの分岐が同じ ring に混在する。
+
+### HW が知らないこと / やること
+
+- **HW が知らない**: process ID, satp, ASID, kernel-vs-user context
+  — これらは spec 上 CTR エントリには含まれない
+- **HW がやる**: 自 hart で発生した、`sctrctl` で許可された privilege
+  mode の分岐を、process boundary を意識せず順次記録
+
+### per-process view を構築するトリック
+
+本研究の SM が採る方針は **per-trap snapshot + satp tagging**:
+
+1. **mode filter**: `sctrctl = U_ENABLE` で **U-mode 分岐のみ記録**。
+   これだけで kernel branches が trace から除かれる
+2. **per-trap snapshot**: M-mode trap entry hook で
+   - その瞬間の `satp` を CSR から読む(trap 直前まで動いていた
+     U-mode プロセスの page table)
+   - CTR の中身を ring 1 slot にコピーし、`satp` を tag として付与
+   - **`sctrstatus = 0` でリセット** → 次の sample window が新鮮に始まる
+3. **キモ**: 「2 つの trap の間」に U-mode で動けるのは **必ず ただ
+   1 つのプロセス**(process 切り替えは必ず trap を伴う)。よって
+   snapshot N は「ある瞬間の satp = X が指すプロセスが、trap N-1 と
+   trap N の間に発行した分岐の trace」と一意に解釈できる
+4. **per-process query**: `get_ctr_snapshot_by_range(target_satp)` が
+   ring を走査し `s->satp == target_satp` の slot だけ返す。これで
+   「daemon 由来の trace だけ取り出す」が成立する
+
+つまり質問「特定プロセスの Ssctr を見たい」の答えは:
+
+- **HW level**: 不可。Ssctr は per-process tag を持たない
+- **SW mediated**: 可。trap 境界 + satp tag で per-process window に
+  分割して再構築する。これが SM が per-trap hook と satp filter を
+  実装する理由
+
+### 帰結する制約 / 注意点
+
+- **CTR が一周する**: 1 trap window が 256 分岐を超えると古い分岐は
+  上書きされる。CPU-bound プロセス(syscall を打たない長いループ)
+  は trap 頻度が低く、古い history を失いやすい
+- **multi-hart**: SM の `s_ring` は global だが、CTR 自体は
+  per-hart。同じプロセスが複数 hart で動くと、snapshot は hart ごと
+  に独立した stream から取られたものが混在する。本研究の demo は
+  単一プロセス・単一 socket scenario なので顕在化しないが、
+  multi-thread daemon を attest する場合は trace の解釈が複雑化する
+- **kernel mode の不可視性**: `sctrctl=U_ENABLE` の選択により S-mode
+  分岐(kernel そのもの)は trace に出ない。kernel 内 ROP は本仕組み
+  では検出できない。逆にこの選択のおかげで daemon の syscall path が
+  kernel 分岐で覆い隠されずに済む
+- **trap-rate 依存**: per-trap snapshot は trap が起きたときだけ
+  発火する。idle に近いプロセスは長時間 sample されない。Phase 2 で
+  per-trap hook(timer + IPI + ecall + exception)を入れているので
+  実用上は kHz オーダーで sample が走るが、trap の少ない hart では
+  視野が狭くなる
+
+### なぜ per-CPU 設計なのか(spec 設計者視点)
+
+CPU 設計上、process ID を CTR に持たせると:
+
+- HW が context switch を理解する必要がある(satp watcher 等)
+- ASID は再利用されるので一意な ID にならない
+- record 単価のサイズが増える
+
+これらを避けるため Ssctr は「**per-hart の生 stream**」というシンプル
+な記録に留め、context 識別は software に委ねる設計になっている。
+本研究の per-trap snapshot + satp tagging はこの分担に乗っかって
+per-process view を再構築している、と整理できる。
+
+## 7. Smstateen との連携 — M-mode 専有
 
 ここが本研究のセキュリティモデルの根幹。
 
@@ -191,7 +264,7 @@ csr_write(sctrstatus, 0);
 これは Smstateen による HW 防御の補完(SM 自身が compromised された
 場合の最後の砦)。
 
-## 7. 本研究での使い方マッピング
+## 8. 本研究での使い方マッピング
 
 | Ssctr 機能 | 本研究の使用箇所 |
 |------------|-------------------|
@@ -204,7 +277,7 @@ csr_write(sctrstatus, 0);
 | 分岐 type 分類 | `cfg_check.cpp::check_trace` で CFG と照合 |
 | tamper drift 検知 | `ctr_snapshot.c::snapshot_check_baseline` で `sctrctl` 等を毎回確認、変更があれば alert |
 
-## 8. spec 参照と仕様ステータス
+## 9. spec 参照と仕様ステータス
 
 - 公式 spec: [riscv-control-transfer-records (Ssctr 1.0 frozen)](
   https://github.com/riscv/riscv-control-transfer-records)
@@ -218,7 +291,7 @@ csr_write(sctrstatus, 0);
 - 実 silicon: 2026 年現時点で量産チップでの広範な実装はまだ。SiFive
   P870、ベンダ独自の研究 chip 等で部分実装がある程度。
 
-## 9. 似て非なる facility との比較
+## 10. 似て非なる facility との比較
 
 | facility | プロビジョン | depth | type 分類 | 専有手段 |
 |----------|------------|-------|-----------|----------|
