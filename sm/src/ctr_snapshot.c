@@ -72,14 +72,18 @@ static int                 s_alert_evidence_valid;
  *    behaviour for the daemon while everything else stays cheap.
  *
  * Slot counts:
- *   CTR_WATCH_MAX = 2 satps watchable simultaneously
+ *   CTR_WATCH_MAX = 1 satp watchable at a time
  *   K = 1 deepest frame per satp (Phase 9 semantics, strict-`>` so
  *       same-depth busy-loop frames do not retrigger memcpy)
  *
- * Total preservation buffer: 2 * sizeof(ctr_snapshot) ~= 12 KiB.
- * That sits comfortably inside the firmware-region budget below the
- * sanctum keys at 0x801ff000 and the kernel payload at 0x80200000. */
-#define CTR_WATCH_MAX  2
+ * Total preservation buffer: 1 * sizeof(ctr_snapshot) ~= 6 KiB.
+ * Sized so the SM's BSS-induced `_fw_end` does not push OpenSBI's
+ * per-hart scratch up onto the sanctum keys at 0x801ff000 (with
+ * 4 harts and HART_STACK_SIZE=0x2000, hart 0's scratch sits at
+ * `_fw_end + 4*0x2000 - 0x1000`; making this buffer larger walks
+ * scratch up into 0x801ff000 and silently corrupts dev_public_key
+ * before sm_copy_key runs). */
+#define CTR_WATCH_MAX  1
 
 struct watch_slot {
   int                 valid;          /* satp registered for watching   */
@@ -116,9 +120,9 @@ int ctr_snapshot_watch_register(uint64_t satp)
   if (watch_lookup(satp))
     return 0;
 
-  /* Pick an empty slot, or evict the oldest by overwriting slot 0
-   * (LRU is overkill for the demo; the orchestration registers a
-   * single daemon at a time and CTR_WATCH_MAX=2 leaves headroom). */
+  /* Pick an empty slot, or evict the oldest by overwriting slot 0.
+   * The orchestration only ever registers a single daemon satp at a
+   * time, so CTR_WATCH_MAX=1 is sufficient. */
   for (uint32_t i = 0; i < CTR_WATCH_MAX; i++) {
     if (!s_watch[i].valid) {
       s_watch[i].valid       = 1;
