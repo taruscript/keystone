@@ -429,11 +429,25 @@ void ctr_snapshot_take(void)
    * (CTR is a HW ring, so storage index != arrival order). */
   slot->wrptr       = (uint32_t)(csr_read(CSR_SCTRSTATUS) & SCTRSTATUS_WRPTR_MASK);
 
-  for (i = 0; i < CTR_SNAPSHOT_MAX_ENTRIES; i++) {
-    if (snapshot_read_entry(i, &slot->entries[depth])) {
+  /* Only the entries written since the last SCTRSTATUS reset belong to
+   * THIS trap window.  Resetting SCTRSTATUS rewinds WRPTR to 0 but does
+   * NOT clear the 256-deep ring, so slots at/after WRPTR still hold stale
+   * branches from an earlier window -- often another process (its satp
+   * differs from the one we record here).  Reading a fixed
+   * CTR_SNAPSHOT_MAX_ENTRIES pulled that cross-process pollution into the
+   * snapshot; under the Phase C sampling floor it was catastrophic --
+   * the frequent forced samples make each window tiny, so nearly every
+   * fixed-size read was dominated by stale entries and the watched
+   * process's own (attack) branches were evicted from the preserve ring.
+   * Cap the read at the window size (WRPTR has not wrapped the ring while
+   * it is < the 256-deep ring), so a snapshot contains only the branches
+   * that actually executed in this single-process window. */
+  uint32_t window = slot->wrptr;
+  if (window > CTR_SNAPSHOT_MAX_ENTRIES)
+    window = CTR_SNAPSHOT_MAX_ENTRIES;
+  for (i = 0; i < window; i++) {
+    if (snapshot_read_entry(i, &slot->entries[depth]))
       depth++;
-      if (depth >= CTR_SNAPSHOT_MAX_ENTRIES) break;
-    }
   }
   slot->depth = depth;
 
