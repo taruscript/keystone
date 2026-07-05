@@ -299,6 +299,24 @@ int main(int argc, char* argv[]) {
            "(pass --expect-nonce <hex> to enforce)\n");
   }
 
+  /* ── Frame/target process consistency (Tier 3 hardening) ────────────
+   * Every preserved frame must belong to the SAME process (satp PPN) as
+   * the code the SM measured, else the trace mixes processes and the CFG
+   * judgement is meaningless.  The SM's window-cap fix makes each frame
+   * single-process; this is the verifier-side check that enforces it. */
+  bool satp_consistent = true;
+  if (mr->sm_target_satp != 0) {
+    const uint64_t PPN = 0xfffffffffffULL;   /* Sv39/48/57 root PPN bits */
+    uint64_t ref = mr->sm_target_satp & PPN;
+    uint32_t fc2 = mr->frame_count > MONITOR_FRAMES_MAX ? MONITOR_FRAMES_MAX
+                                                        : mr->frame_count;
+    for (uint32_t f = 0; f < fc2; f++)
+      if ((mr->frames[f].satp & PPN) != ref) satp_consistent = false;
+    printf("Frame/target consistency: %s\n",
+           satp_consistent ? "OK — all frames share the measured process"
+                           : "MISMATCH — frames mix processes (unreliable)");
+  }
+
   /* ── Target code binding (#2, Phase B) ──────────────────────────────
    * Compare the SM's independent measurement of the mapped executable
    * pages to the vendor's reference.  This trusts the SM measurement,
@@ -421,6 +439,13 @@ int main(int argc, char* argv[]) {
       "  what was certified, even if the host declared the expected hash;\n"
       "  rejecting fail-closed.\n");
     return 11;
+  }
+  if (!satp_consistent) {
+    printf(
+      "RESULT: MIXED-PROCESS EVIDENCE — the preserved frames belong to\n"
+      "  different processes than the measured target, so the trace cannot\n"
+      "  be judged against the target's CFG; rejecting fail-closed.\n");
+    return 12;
   }
   if (agg_alert) {
     printf(
