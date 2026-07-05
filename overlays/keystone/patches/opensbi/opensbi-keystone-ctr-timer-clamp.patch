@@ -1,0 +1,44 @@
+Clamp the machine timer deadline for the Keystone SM sampling floor.
+
+When the SM is actively watching a target for control-flow attestation, a
+malicious S-mode could request a far-future machine timer and then run
+tickless with no syscalls, opening a blind window in which an attack
+executes without any M-mode trap -- and therefore without any CTR
+snapshot.  The per-trap snapshot hook cannot help there because no trap
+occurs.
+
+Add a Keystone hook at the single point where OpenSBI arms the timer
+(sbi_timer_event_start).  When populated by the Security Monitor it clamps
+every deadline the firmware installs to at most now+floor, so a machine
+timer interrupt -- and thus a snapshot -- always fires within the floor
+regardless of what S-mode requested.  S-mode receives an early, spurious
+timer interrupt and re-arms; that re-arm is clamped too, giving a
+self-sustaining floor.  Left NULL in non-Keystone builds.
+
+--- a/lib/sbi/sbi_timer.c
++++ b/lib/sbi/sbi_timer.c
+@@ -22,6 +22,14 @@
+ static u64 (*get_time_val)(void);
+ static const struct sbi_timer_device *timer_dev = NULL;
+ 
++/*
++ * Keystone CTR sampling-floor hook, populated by the Security Monitor.
++ * When non-NULL, clamps every timer deadline OpenSBI arms so the SM's
++ * per-trap snapshot floor holds even if S-mode requests a far-future
++ * timer.  Left NULL in non-Keystone builds.
++ */
++u64 (*keystone_ctr_timer_clamp)(u64 next_event) = (void *)0;
++
+ #if __riscv_xlen == 32
+ static u64 get_ticks(void)
+ {
+@@ -120,6 +128,9 @@
+ {
+ 	sbi_pmu_ctr_incr_fw(SBI_PMU_FW_SET_TIMER);
+ 
++	if (keystone_ctr_timer_clamp)
++		next_event = keystone_ctr_timer_clamp(next_event);
++
+ 	/**
+ 	 * Update the stimecmp directly if available. This allows
+ 	 * the older software to leverage sstc extension on newer hardware.

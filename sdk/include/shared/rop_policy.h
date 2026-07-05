@@ -26,6 +26,24 @@
 /* Maximum CTR entries captured into the report (fits 1024-byte data limit). */
 #define MAX_ROP_ENTRIES     30
 
+/* Size in bytes of the signed `struct report` the SM returns from
+ * attest_enclave() (definition in sm/src/enclave.h).  It is FIXED
+ * regardless of the signed data_len because enclave_report.data is a
+ * fixed ATTEST_DATA_MAXLEN-byte array:
+ *
+ *   enclave_report = hash(MDSIZE=64) + data_len(8)
+ *                    + data(ATTEST_DATA_MAXLEN=8192) + signature(64)  = 8328
+ *   sm_report      = hash(64) + public_key(32) + signature(64)        =  160
+ *   + dev_public_key(32)                                              =   32
+ *                                                                      = 8520
+ *
+ * Every attest_enclave() caller's report buffer must be at least this
+ * big, and the eyrie runtime copies exactly this many bytes back to the
+ * caller (runtime/call/syscall.c).  sm/src/enclave.c static-asserts
+ * sizeof(struct report) == KEYSTONE_REPORT_SIZE, so any change to
+ * ATTEST_DATA_MAXLEN that is not mirrored here fails the SM build. */
+#define KEYSTONE_REPORT_SIZE  8520u
+
 /* Branch types per RISC-V Ssctr spec (CTRDATA[3:0]) */
 #define CTR_TYPE_NONE              0
 #define CTR_TYPE_EXCEPTION         1
@@ -50,8 +68,17 @@ struct rop_ctr_entry {
   uint32_t flags;   /* bit 0: mispredicted */
 };
 
-/* Phase 2/3: CTR snapshot ring entry shared between SM, runtime, and eapps. */
-#define CTR_SNAPSHOT_MAX_ENTRIES   256
+/* Phase 2/3: CTR snapshot ring entry shared between SM, runtime, and eapps.
+ *
+ * Phase 10 shrunk this from 256 to 64.  The HW CTR ring is 256 deep but
+ * we only ever ship MAX_ROP_ENTRIES (=30) branches per frame to the
+ * verifier, so a 64-entry buffer in the snapshot is plenty.  The cost
+ * being optimised is the SM-side slow path: reading one CTR entry takes
+ * 5 indirect CSR ops, so 256 entries == 1280 CSR ops per trap.  At the
+ * vuln-server's ~10 kHz busy-loop syscall rate the SM would otherwise
+ * saturate the emulated CPU during the brief unfrozen window between
+ * `register` and `freeze`. */
+#define CTR_SNAPSHOT_MAX_ENTRIES   64
 
 /* Tamper-detection bits raised by the SM at sample time when CTR config
  * has drifted from the Phase 1 baseline.  Phase 4 onward: SM no longer
@@ -81,7 +108,12 @@ struct ctr_snapshot {
  * attest_enclave to sign the result.  Magic intentionally differs from
  * ROP_ATTEST_MAGIC so the SM does not run its own analysis on top. */
 #define MONITOR_REPORT_MAGIC   0x544E4F4DUL  /* "MONT" little-endian */
-#define MONITOR_REPORT_VERSION 1U
+/* Phase 10 multi-frame: version 2 carries up to MONITOR_FRAMES_MAX
+ * per-satp frames (each a slice of the SM's preserve ring).  Older
+ * v1 readers consumed a single embedded trace; the v2 layout moves
+ * per-frame fields into struct monitor_frame so the verifier can
+ * CFG-check every frame the SM observed under the watched satp. */
+#define MONITOR_REPORT_VERSION 4U
 
 #define MONITOR_VERDICT_NORMAL  0u
 #define MONITOR_VERDICT_ROP     1u
@@ -90,26 +122,67 @@ struct ctr_snapshot {
  * the report carries UNKNOWN to signal "raw evidence, please verify". */
 #define MONITOR_VERDICT_UNKNOWN 2u
 
+/* Phase B (#2 Trusted Target Binding): flags for the SM's independent
+ * measurement of the target's executable code.  MEASURED = the SM walked
+ * the target page table and hashed at least one mapped X page;
+ * RANGE_INCOMPLETE = some pages in the declared .text range were not
+ * mapped executable+user (the measurement is over a partial region and
+ * must be treated fail-closed). */
+#define SM_CODE_MEASURED          (1u << 0)
+#define SM_CODE_RANGE_INCOMPLETE  (1u << 1)
+#define SM_CODE_WX                (1u << 2)  /* writable+executable page seen */
+
+/* Phase 10: maximum number of frames a single signed report can
+ * carry.  Matches CTR_WATCH_RING_K in the SM (sm/src/ctr_snapshot.c).
+ * sizeof(monitor_report) ~= 80 + 64*752 = 48208 bytes, so
+ * ATTEST_DATA_MAXLEN must be at least 64 KiB.  Larger K + smaller
+ * report no longer trade off against SM heuristics -- the verifier
+ * walks ALL K frames and reports any CFI violation, so K is bounded
+ * only by signing cost and BSS budget. */
+#define MONITOR_FRAMES_MAX  8
+
+/* One captured frame from the SM's per-satp preserve ring.  All
+ * fields except entries[] are copied verbatim from struct
+ * ctr_snapshot; entries[] is the verifier-friendly subset (most
+ * recent MAX_ROP_ENTRIES branches in time order, decoded out of
+ * the HW ring on the eapp side). */
+struct monitor_frame {
+  uint64_t mtime;
+  uint64_t satp;
+  uint32_t depth;
+  uint32_t wrptr;
+  uint32_t alert_flags;
+  uint32_t entry_count;
+  struct rop_ctr_entry entries[MAX_ROP_ENTRIES];
+};
+
 struct monitor_report {
   uint32_t magic;        /* MONITOR_REPORT_MAGIC                       */
-  uint32_t version;
+  uint32_t version;      /* MONITOR_REPORT_VERSION (=2)                */
   uint8_t  nonce[32];    /* verifier-supplied nonce, echoed for binding */
-  uint64_t mtime;        /* mtime of the analyzed snapshot              */
-  uint64_t satp;         /* satp of the analyzed snapshot               */
-  uint32_t depth;        /* number of CTR entries in the snapshot       */
-  uint32_t alert_flags;  /* CTR_ALERT_* observed at sample time         */
-  uint32_t ret_count;    /* RETURN entries in the snapshot              */
-  uint32_t call_count;   /* DIRECT_CALL + INDIRECT_CALL entries         */
-  uint32_t gadget_count; /* short-distance returns (informational)      */
-  uint32_t verdict;      /* MONITOR_VERDICT_*                           */
-  uint32_t entry_count;  /* number of evidence entries below            */
-  uint32_t snapshot_wrptr; /* HW WRPTR at sample time, for time reorder  */
-  /* Phase 4: SHA-256 of the daemon binary the verifier should hold.
-   * Filled by the eapp from a host-supplied OCALL once Phase 7 wires
-   * that up; until then it is left zeroed -- legacy verifiers ignore
-   * trailing bytes outside the bounded fields. */
+  /* SHA-256 of the daemon binary the verifier holds; lets the verifier
+   * reject reports paired with the wrong CFG file.  Host fills via
+   * OCALL_GET_BINARY_INFO; zeroed when no binary info was supplied. */
   uint8_t  expected_binary_hash[32];
-  struct rop_ctr_entry entries[MAX_ROP_ENTRIES];
+  uint32_t verdict;      /* MONITOR_VERDICT_*                          */
+  uint32_t frame_count;  /* 0..MONITOR_FRAMES_MAX                      */
+  /* Phase B (#2 Trusted Target Binding).  The eapp fills the three input
+   * fields from binary_info; the SM, at attest time, walks the page
+   * table rooted at sm_target_satp and hashes the executable pages
+   * actually mapped in [sm_text_base, sm_text_base+sm_text_size),
+   * writing sm_code_hash/pages/flags before signing.  This lets the
+   * verifier trust the SM's independent measurement instead of the
+   * untrusted host's self-declared expected_binary_hash. */
+  uint64_t sm_target_satp;   /* eapp input: watched process satp        */
+  uint64_t sm_text_base;     /* eapp input: .text base VA               */
+  uint64_t sm_text_size;     /* eapp input: .text size                  */
+  uint8_t  sm_code_hash[64]; /* SM output: SHA3-512 of mapped X pages   */
+  uint32_t sm_code_pages;    /* SM output: pages measured               */
+  uint32_t sm_code_missing;  /* SM output: pages unmapped in range      */
+  uint32_t sm_code_nonexec;  /* SM output: pages mapped but not X       */
+  uint32_t sm_code_wx;       /* SM output: writable+executable pages    */
+  uint32_t sm_code_flags;    /* SM output: SM_CODE_*                     */
+  struct monitor_frame frames[MONITOR_FRAMES_MAX];
 };
 
 /*

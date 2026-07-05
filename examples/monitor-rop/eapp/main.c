@@ -1,19 +1,20 @@
 /* SPDX-License-Identifier: BSD-2-Clause */
 /*
- * monitor-rop enclave application.
+ * monitor-rop enclave application (Phase 10 multi-frame).
  *
- * Pulls a CTR snapshot from the SM-private ring, copies the recorded
- * branch entries verbatim into a struct monitor_report, and asks the
- * SM to sign it via attest_enclave().  The signature chain
+ * Walks the SM's per-satp preserve ring (latest K frames), copies each
+ * frame's branch entries into a single struct monitor_report, and asks
+ * the SM to sign it via attest_enclave().  The signature chain
  * (device_pubkey -> sm_pubkey -> enclave_pubkey) lets a remote verifier
  * check that this evidence was produced by THIS enclave on a
  * Phase-1-locked Keystone box, even if the host kernel is rooted.
  *
- * Phase 4: detection logic was moved out of the eapp.  The report ships
- * raw evidence + tamper-drift alert bits + WRPTR + binary hash, and the
- * verdict is fixed at MONITOR_VERDICT_UNKNOWN -- the verifier runs CFG
- * checking against the vendor-supplied control-flow description and
- * issues the final judgement.
+ * Phase 4: detection logic was moved out of the eapp.  Phase 10:
+ * the eapp signs ALL K frames the SM observed under the watched satp
+ * instead of picking one -- the verifier runs CFG checking on every
+ * frame and reports a violation if any frame fails.  The verdict in
+ * the report stays MONITOR_VERDICT_UNKNOWN; the verifier issues the
+ * final judgement.
  *
  * The struct uses MONITOR_REPORT_MAGIC (not ROP_ATTEST_MAGIC) so the SM
  * treats the data as opaque and signs it verbatim.
@@ -27,53 +28,26 @@
 #define OCALL_GET_NONCE        2
 #define OCALL_GET_BINARY_INFO  3   /* Phase 7 */
 
-#define REPORT_BUFSIZE     2048
+/* Phase 10: must be ≥ runtime rt_copy_buffer_1 size (4 pages = 16 KiB)
+ * so the signed report copied back from the runtime fits without
+ * truncation; the actual `struct report` is ~8.4 KiB with the bumped
+ * ATTEST_DATA_MAXLEN=8192 (K=8 frames). */
+#define REPORT_BUFSIZE     (16 * 1024)
 
-#define ROP_SHORT_DISTANCE  32  /* informational gadget-distance hint */
-
-/* ~6 KiB; placed in BSS so the eapp's small stack stays untouched. */
+/* ~6 KiB; placed in BSS so the eapp's small stack stays untouched.
+ * Reused across all K ring slots. */
 static struct ctr_snapshot snap;
 
-static void build_report(struct monitor_report *out, const struct ctr_snapshot *s) {
-  uint32_t ret_n = 0, call_n = 0, gad = 0;
-  uint64_t prev_from = 0;
-  int      have_prev = 0;
+static void pack_frame(struct monitor_frame *out, const struct ctr_snapshot *s) {
   uint32_t cap = s->depth < MAX_ROP_ENTRIES ? s->depth : MAX_ROP_ENTRIES;
-
-  /* Counts are kept as informational fields only; the verifier ignores
-   * them when running CFG-based checking. */
-  for (uint32_t i = 0; i < s->depth; i++) {
-    uint32_t t    = s->entries[i].type;
-    uint64_t from = s->entries[i].from;
-
-    if (t == CTR_TYPE_RETURN) {
-      ret_n++;
-      if (have_prev && from > prev_from &&
-          (from - prev_from) < (uint64_t)ROP_SHORT_DISTANCE)
-        gad++;
-    } else if (t == CTR_TYPE_DIRECT_CALL || t == CTR_TYPE_INDIRECT_CALL) {
-      call_n++;
-    }
-    prev_from = from;
-    have_prev = 1;
-  }
-
   for (uint32_t i = 0; i < cap; i++)
     out->entries[i] = s->entries[i];
-
-  out->mtime          = s->mtime;
-  out->satp           = s->satp;
-  out->depth          = s->depth;
-  out->alert_flags    = s->alert_flags;
-  out->ret_count      = ret_n;
-  out->call_count     = call_n;
-  out->gadget_count   = gad;
-  out->entry_count    = cap;
-  out->snapshot_wrptr = s->wrptr;
-  /* expected_binary_hash[] is left zeroed here.  Phase 7 will wire an
-   * OCALL so the host hands the daemon ELF SHA-256 to the eapp; until
-   * then the verifier accepts a zero hash with a warning. */
-  out->verdict        = MONITOR_VERDICT_UNKNOWN;
+  out->mtime       = s->mtime;
+  out->satp        = s->satp;
+  out->depth       = s->depth;
+  out->wrptr       = s->wrptr;
+  out->alert_flags = s->alert_flags;
+  out->entry_count = cap;
 }
 
 int main(void) {
@@ -91,45 +65,62 @@ int main(void) {
   if (retdata.size >= sizeof(bi))
     copy_from_shared(&bi, retdata.offset, sizeof(bi));
 
-  /* ── Step 3: Pull the daemon-side snapshot from the SM ring ──────── */
-  size_t sn_count = 0;
-  if (bi.text_size != 0) {
-    size_t found = 0;
-    get_ctr_snapshot_by_range(&snap, sizeof(snap),
-                                (uintptr_t)bi.text_base,
-                                (uintptr_t)(bi.text_base + bi.text_size),
-                                &found,
-                                (uintptr_t)bi.target_satp);
-    if (found) sn_count = 1;
-  }
-  /* Fallback: when no binary info was supplied OR no daemon-side
-   * snapshot is currently in the ring, take the most recent one so the
-   * report is still useful for tamper-drift inspection. */
-  if (sn_count == 0)
-    get_ctr_snapshots(&snap, sizeof(snap), &sn_count);
-
-  /* ── Step 4: Build the monitor report ─────────────────────────────── */
+  /* ── Step 3: Initialize the report ───────────────────────────────── */
   static struct monitor_report report;
   for (size_t i = 0; i < sizeof(report); i++)
     ((unsigned char *)&report)[i] = 0;
-  report.magic   = MONITOR_REPORT_MAGIC;
-  report.version = MONITOR_REPORT_VERSION;
+  report.magic       = MONITOR_REPORT_MAGIC;
+  report.version     = MONITOR_REPORT_VERSION;
+  report.verdict     = MONITOR_VERDICT_UNKNOWN;
   for (int i = 0; i < 32; i++) report.nonce[i] = nonce[i];
+  for (int i = 0; i < 32; i++) report.expected_binary_hash[i] = bi.sha3_256[i];
 
-  if (sn_count > 0) {
-    build_report(&report, &snap);
-  } else {
-    /* No data was available -- still sign the report so the verifier sees
-     * the empty-ring condition rather than a missing report. */
-    report.verdict = MONITOR_VERDICT_UNKNOWN;
+  /* Phase B (#2 Trusted Target Binding): hand the target .text bounds to
+   * the SM so it measures the actually-mapped executable pages at attest
+   * time (SM fills report.sm_code_* before signing).  sm_target_satp is
+   * set below from a captured frame's REAL satp. */
+  report.sm_text_base   = bi.text_base;
+  report.sm_text_size   = bi.text_size;
+  report.sm_target_satp = bi.target_satp;   /* fallback; overridden below */
+
+  /* ── Step 4: Walk the SM's per-satp preserve ring and pack each
+   *           captured frame into report.frames[].  When bi.target_satp
+   *           is unset (no host-side pid resolution) we fall back to
+   *           one global-ring snapshot so the report is still useful
+   *           for tamper-drift inspection. */
+  uint32_t packed = 0;
+  if (bi.target_satp != 0) {
+    for (unsigned int slot = 0;
+         slot < MONITOR_FRAMES_MAX && packed < MONITOR_FRAMES_MAX;
+         slot++) {
+      size_t count = 0;
+      int rc = get_ctr_watch_frame(&snap, sizeof(snap),
+                                     (uintptr_t)bi.target_satp, slot,
+                                     &count);
+      if (rc != 0) break;            /* slot >= count, stop */
+      pack_frame(&report.frames[packed++], &snap);
+      if (slot + 1 >= count) break;  /* drained the ring */
+    }
   }
-  /* Embed the daemon binary measurement supplied by the host so the
-   * verifier can reject reports paired with the wrong CFG file. */
-  for (int i = 0; i < 32; i++)
-    report.expected_binary_hash[i] = bi.sha3_256[i];
+
+  if (packed == 0) {
+    size_t sn_count = 0;
+    get_ctr_snapshots(&snap, sizeof(snap), &sn_count);
+    if (sn_count > 0)
+      pack_frame(&report.frames[packed++], &snap);
+  }
+  report.frame_count = packed;
+
+  /* Phase B: prefer a captured frame's REAL satp for the SM measurement.
+   * The driver hands us an Sv39-shaped satp (mode=8) reconstructed from
+   * mm->pgd, but Linux here runs Sv57 (mode=0xa); the frame's satp is the
+   * actual hardware value, so the SM walks the correct number of levels.
+   * PPN is identical between the two. */
+  if (packed > 0 && report.frames[0].satp != 0)
+    report.sm_target_satp = report.frames[0].satp;
 
   /* ── Step 5: Sign via attest_enclave (magic != ROP_ATTEST_MAGIC ⇒ SM
-   *           will sign verbatim, no on-the-fly analysis) ──────────── */
+   *           signs verbatim, no on-the-fly analysis) ──────────────── */
   static char report_buf[REPORT_BUFSIZE];
   attest_enclave(report_buf, &report, sizeof(report));
 

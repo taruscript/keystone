@@ -43,17 +43,62 @@ struct Cfg {
 };
 
 struct CfgViolation {
-  uint32_t    entry_idx;       /* index in time-ordered trace */
+  uint32_t    frame_idx;       /* which monitor_frame (0..frame_count-1) */
+  uint32_t    entry_idx;       /* index in time-ordered trace within frame */
   std::string detail;
 };
 
+/* Three-valued, fail-closed verdict (thesis Trace Contract / USENIX P2).
+ * A trace is VALID only when it is BOTH violation-free AND carries enough
+ * in-scope evidence to justify that conclusion.  INVALID means a concrete
+ * control-flow integrity violation was observed.  INCONCLUSIVE means the
+ * evidence is insufficient (0 frames, 0 in-.text branches checked, or the
+ * verifier's Trace Contract on coverage/loss was not met) -- it is NOT a
+ * pass.  The old fail-open behaviour (empty/out-of-scope trace -> VALID)
+ * is exactly what this replaces. */
+enum class CfgVerdict { VALID, INVALID, INCONCLUSIVE };
+
+const char* cfg_verdict_str(CfgVerdict v);
+
 struct CfgCheckResult {
-  bool                       valid = true;
-  uint32_t                   entries_checked = 0;
-  uint32_t                   entries_skipped = 0;   /* outside .text */
+  CfgVerdict                 verdict = CfgVerdict::INCONCLUSIVE;
+  bool                       valid = false;  /* == (verdict==VALID); kept for callers */
+  uint32_t                   frames_present  = 0;   /* frames actually walked        */
+  uint64_t                   captured        = 0;   /* branches shipped across frames */
+  uint32_t                   entries_checked = 0;   /* in-.text, CFG-checked          */
+  uint32_t                   entries_skipped = 0;   /* outside .text                  */
+  uint64_t                   dropped         = 0;   /* SM depth beyond shipped subset */
+  uint32_t                   frames_ring_saturated = 0;   /* HW/SM CTR ring wrapped   */
+  bool                       any_frame_truncated = false; /* frame hit MAX_ROP_ENTRIES */
+  uint64_t                   obs_span        = 0;   /* newest-oldest frame mtime (#7) */
+  uint64_t                   max_gap         = 0;   /* largest gap between samples (#7)*/
   std::vector<CfgViolation>  violations;
   std::string                binary_hash_status;    /* human-readable */
+  std::string                inconclusive_reason;   /* set when verdict==INCONCLUSIVE */
 };
+
+/* Verifier policy: how much in-scope evidence a violation-free trace must
+ * carry before it may be reported VALID (thesis §Trace Contract, USENIX
+ * P2).  Anything below these bounds is downgraded to INCONCLUSIVE rather
+ * than silently accepted.  Defaults are permissive except for the two
+ * structural checks (>=1 frame, >=1 checked branch) which check_trace
+ * already enforces unconditionally; tighten via the verifier CLI. */
+struct TraceContract {
+  uint32_t min_frames            = 1;           /* need >=1 captured frame           */
+  uint32_t min_checked           = 1;           /* need >=1 in-.text branch checked   */
+  double   max_skip_ratio        = 1.0;         /* skipped/(checked+skipped); 1=off   */
+  uint64_t max_dropped           = UINT64_MAX;  /* max tolerated dropped branches     */
+  bool     reject_ring_saturated = false;       /* wrapped ring => insufficient       */
+  /* #7 freshness: largest tolerated gap (in mtime ticks) between two
+   * consecutive preserved samples.  A gap beyond this is a blind window
+   * in which an attack could hide, so it is fail-closed (INCONCLUSIVE). */
+  uint64_t max_unobserved        = UINT64_MAX;
+};
+
+/* Apply the contract to an already-computed result.  Only ever downgrades
+ * VALID -> INCONCLUSIVE (never upgrades, never clears a violation).  Sets
+ * res.inconclusive_reason and returns the final verdict. */
+CfgVerdict apply_trace_contract(CfgCheckResult& res, const TraceContract& c);
 
 /* Parse a cfg.json file written by sdk/tools/cfg_extract/cfg_extract.py.
  * Returns false on parse error and writes the message to *err. */

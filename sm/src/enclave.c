@@ -10,6 +10,7 @@
 #include "platform-hook.h"
 #include "ctr_rop.h"
 #include "ctr_snapshot.h"
+#include "target_measure.h"
 #include <sbi/sbi_string.h>
 #include <sbi/riscv_asm.h>
 #include <sbi/riscv_locks.h>
@@ -603,6 +604,14 @@ unsigned long resume_enclave(struct sbi_trap_regs *regs, enclave_id eid)
   return SBI_ERR_SM_ENCLAVE_SUCCESS;
 }
 
+/* The shared KEYSTONE_REPORT_SIZE (sdk/include/shared/rop_policy.h) is what
+ * the eyrie runtime copies back to attest_enclave() callers and what every
+ * caller sizes its report buffer to.  If ATTEST_DATA_MAXLEN (or the report
+ * layout) changes without updating that macro, fail the build here rather
+ * than silently truncating or overflowing caller buffers. */
+_Static_assert(sizeof(struct report) == KEYSTONE_REPORT_SIZE,
+               "KEYSTONE_REPORT_SIZE is out of sync with struct report");
+
 unsigned long attest_enclave(uintptr_t report_ptr, uintptr_t data, uintptr_t size, enclave_id eid)
 {
   int attestable;
@@ -649,6 +658,32 @@ unsigned long attest_enclave(uintptr_t report_ptr, uintptr_t data, uintptr_t siz
       sbi_memcpy(report.enclave.data, &rop_out, sizeof(rop_out));
       report.enclave.data_len = sizeof(rop_out);
       size = sizeof(rop_out); /* signing must cover the full rop_attest_data */
+    }
+  }
+
+  /* Phase B (#2 Trusted Target Binding): when the eapp submits a monitor
+   * report carrying a target satp + .text bounds, measure the executable
+   * pages actually mapped there and write the SM's independent
+   * measurement into the report BEFORE signing.  Modifies fields in
+   * place (no change to `size`), so the signature covers sm_code_*. */
+  if (size >= (uintptr_t)sizeof(struct monitor_report)) {
+    struct monitor_report *mr =
+        (struct monitor_report *)report.enclave.data;
+    if (mr->magic == MONITOR_REPORT_MAGIC &&
+        mr->sm_target_satp != 0 && mr->sm_text_size != 0) {
+      struct code_meas_stats st;
+      int mrc = sm_measure_code(mr->sm_target_satp, mr->sm_text_base,
+                                mr->sm_text_size, mr->sm_code_hash, &st);
+      mr->sm_code_pages   = st.pages_measured;
+      mr->sm_code_missing = st.pages_missing;
+      mr->sm_code_nonexec = st.pages_nonexec;
+      mr->sm_code_wx      = st.pages_wx;
+      mr->sm_code_flags   = SM_CODE_MEASURED;
+      if (mrc != 0 || st.pages_missing || st.pages_nonexec ||
+          st.pages_nonuser)
+        mr->sm_code_flags |= SM_CODE_RANGE_INCOMPLETE;
+      if (st.pages_wx)
+        mr->sm_code_flags |= SM_CODE_WX;
     }
   }
 #endif /* KEYSTONE_CTR_ENABLED */
@@ -918,6 +953,51 @@ unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
     }
     *out_found = 1;
     break;
+  }
+
+unlock:
+  spin_unlock(&encl_lock);
+  return ret;
+}
+
+unsigned long get_ctr_watch_frame(uintptr_t dest, uintptr_t dest_size,
+                                    uint64_t  target_satp, uint32_t slot,
+                                    unsigned long *out_count,
+                                    enclave_id eid)
+{
+  int valid;
+  unsigned long ret = SBI_ERR_SM_ENCLAVE_SUCCESS;
+
+  if (out_count == NULL)
+    return SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+  *out_count = 0;
+
+  if (dest_size < sizeof(struct ctr_snapshot))
+    return SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+
+  spin_lock(&encl_lock);
+  valid = (ENCLAVE_EXISTS(eid) && enclaves[eid].state >= FRESH);
+  if (!valid) {
+    ret = SBI_ERR_SM_ENCLAVE_NOT_INITIALIZED;
+    goto unlock;
+  }
+
+  *out_count = ctr_snapshot_get_preserved_count(target_satp);
+  if (slot >= *out_count) {
+    ret = SBI_ERR_SM_ENCLAVE_NOT_ACCESSIBLE;   /* slot >= count */
+    goto unlock;
+  }
+
+  const struct ctr_snapshot *s =
+      ctr_snapshot_get_preserved_slot(target_satp, slot);
+  if (!s) {
+    ret = SBI_ERR_SM_ENCLAVE_NOT_ACCESSIBLE;
+    goto unlock;
+  }
+
+  if (copy_from_sm(dest, (void *)s, sizeof(*s))) {
+    ret = SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+    goto unlock;
   }
 
 unlock:

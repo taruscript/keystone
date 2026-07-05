@@ -44,12 +44,13 @@ static std::string bytes_to_hex(const uint8_t* b, size_t n) {
   return s;
 }
 
-static std::string format_violation(uint32_t i, const struct rop_ctr_entry& e,
+static std::string format_violation(uint32_t f_idx, uint32_t i,
+                                     const struct rop_ctr_entry& e,
                                      const std::string& msg) {
   char buf[256];
   std::snprintf(buf, sizeof(buf),
-      "entry %u: type=%s from=0x%lx to=0x%lx -- %s",
-      i, rop_branch_type_str(e.type),
+      "frame %u entry %u: type=%s from=0x%lx to=0x%lx -- %s",
+      f_idx, i, rop_branch_type_str(e.type),
       (unsigned long)e.from, (unsigned long)e.to,
       msg.c_str());
   return std::string(buf);
@@ -113,9 +114,9 @@ bool load_cfg(const std::string& path, Cfg& out, std::string& err) {
  * slot when the ring is full.  When depth < ring size the ring did not
  * wrap and storage order already equals time order. */
 static std::vector<rop_ctr_entry>
-reorder_by_wrptr(const struct monitor_report& r) {
+reorder_by_wrptr(const struct monitor_frame& f) {
   std::vector<rop_ctr_entry> out;
-  uint32_t n = std::min<uint32_t>(r.entry_count, MAX_ROP_ENTRIES);
+  uint32_t n = std::min<uint32_t>(f.entry_count, MAX_ROP_ENTRIES);
   out.reserve(n);
 
   /* The ring slot count *we sample* is bounded by MAX_ROP_ENTRIES; if
@@ -124,13 +125,13 @@ reorder_by_wrptr(const struct monitor_report& r) {
    * the safest behaviour is: only attempt the wrptr permutation when
    * the trace is genuinely full (entry_count == MAX_ROP_ENTRIES).  In
    * the non-full case, storage order is already arrival order. */
-  if (n < MAX_ROP_ENTRIES || r.snapshot_wrptr >= n) {
-    for (uint32_t i = 0; i < n; i++) out.push_back(r.entries[i]);
+  if (n < MAX_ROP_ENTRIES || f.wrptr >= n) {
+    for (uint32_t i = 0; i < n; i++) out.push_back(f.entries[i]);
     return out;
   }
-  uint32_t start = r.snapshot_wrptr % n;
+  uint32_t start = f.wrptr % n;
   for (uint32_t i = 0; i < n; i++)
-    out.push_back(r.entries[(start + i) % n]);
+    out.push_back(f.entries[(start + i) % n]);
   return out;
 }
 
@@ -141,6 +142,193 @@ const std::string& cfg_function_at(const Cfg& cfg, uint64_t pc) {
   for (const auto& kv : cfg.functions)
     if (pc >= kv.second.start && pc < kv.second.end) return kv.first;
   return none;
+}
+
+/* Walk one preserved frame against the CFG; append findings to `res`. */
+static void check_one_frame(uint32_t f_idx,
+                             const struct monitor_frame& frame,
+                             const Cfg& cfg,
+                             CfgCheckResult& res)
+{
+  auto trace = reorder_by_wrptr(frame);
+
+  /* Shadow stack is per-frame: the K frames are independent samples
+   * separated by unobserved gaps, so a CALL in frame i can never bind
+   * a RET in frame j. */
+  std::vector<uint64_t> shadow;
+
+  for (uint32_t i = 0; i < trace.size(); i++) {
+    const auto& e = trace[i];
+
+    /* Skip out-of-scope entries (kernel branches, traps).  This is
+     * coarse: any branch whose source is outside the daemon's .text
+     * is treated as "not described by the vendor's CFG". */
+    if (e.from < cfg.text_base ||
+        e.from >= cfg.text_base + cfg.text_size) {
+      res.entries_skipped++;
+      if (e.type == CTR_TYPE_EXCEPTION || e.type == CTR_TYPE_INTERRUPT ||
+          e.type == CTR_TYPE_TRAP_RET)
+        shadow.clear();
+      continue;
+    }
+    res.entries_checked++;
+
+    auto it = cfg.branches.find(e.from);
+    if (it == cfg.branches.end()) {
+      res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+          "no CFG branch at this PC -- code path not in static analysis")});
+      res.valid = false;
+      continue;
+    }
+    const CfgBranch& b = it->second;
+
+    switch (e.type) {
+      case CTR_TYPE_DIRECT_CALL: {
+        if (b.kind != "call") {
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+              "CFG kind=" + b.kind + " but trace says DIRECT_CALL")});
+          res.valid = false;
+          break;
+        }
+        if (b.target != e.to) {
+          char buf[128];
+          std::snprintf(buf, sizeof(buf),
+              "DIRECT_CALL target mismatch: CFG=0x%lx observed=0x%lx",
+              (unsigned long)b.target, (unsigned long)e.to);
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e, buf)});
+          res.valid = false;
+          break;
+        }
+        shadow.push_back(b.ret_addr);
+        break;
+      }
+
+      case CTR_TYPE_INDIRECT_CALL: {
+        if (b.kind != "indirect_call") {
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+              "CFG kind=" + b.kind + " but trace says INDIRECT_CALL")});
+          res.valid = false;
+          break;
+        }
+        bool ok = std::find(b.possible_targets.begin(),
+                             b.possible_targets.end(), e.to) !=
+                  b.possible_targets.end();
+        if (!ok) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf),
+              "INDIRECT_CALL to 0x%lx not in CFG possible_targets (%zu candidates)",
+              (unsigned long)e.to, b.possible_targets.size());
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e, buf)});
+          res.valid = false;
+        }
+        shadow.push_back(b.ret_addr);
+        break;
+      }
+
+      case CTR_TYPE_RETURN: {
+        if (b.kind != "ret") {
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+              "CFG kind=" + b.kind + " but trace says RETURN")});
+          res.valid = false;
+          break;
+        }
+        if (shadow.empty()) {
+          /* Window started mid-execution -- legitimate return whose
+           * matching call happened before our snapshot.  Tolerate. */
+          break;
+        }
+        uint64_t expected = shadow.back();
+        shadow.pop_back();
+        if (expected != e.to) {
+          char buf[200];
+          std::snprintf(buf, sizeof(buf),
+              "RA HIJACK: shadow stack expected 0x%lx, observed return to 0x%lx (%s)",
+              (unsigned long)expected, (unsigned long)e.to,
+              cfg_function_at(cfg, e.to).c_str());
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e, buf)});
+          res.valid = false;
+        }
+        break;
+      }
+
+      case CTR_TYPE_DIRECT_JUMP:
+      case CTR_TYPE_OTHER_DIR_JUMP: {
+        if (b.kind != "jump") {
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+              "CFG kind=" + b.kind + " but trace says DIRECT_JUMP")});
+          res.valid = false;
+          break;
+        }
+        if (b.target != e.to) {
+          char buf[128];
+          std::snprintf(buf, sizeof(buf),
+              "DIRECT_JUMP target mismatch: CFG=0x%lx observed=0x%lx",
+              (unsigned long)b.target, (unsigned long)e.to);
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e, buf)});
+          res.valid = false;
+        }
+        break;
+      }
+
+      case CTR_TYPE_INDIRECT_JUMP:
+      case CTR_TYPE_OTHER_IND_JUMP: {
+        if (b.kind != "indirect_jump") {
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+              "CFG kind=" + b.kind + " but trace says INDIRECT_JUMP")});
+          res.valid = false;
+          break;
+        }
+        bool ok = std::find(b.possible_targets.begin(),
+                             b.possible_targets.end(), e.to) !=
+                  b.possible_targets.end();
+        if (!ok) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf),
+              "INDIRECT_JUMP to 0x%lx not in CFG possible_targets (%zu candidates)",
+              (unsigned long)e.to, b.possible_targets.size());
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e, buf)});
+          res.valid = false;
+        }
+        break;
+      }
+
+      case CTR_TYPE_TAKEN_BRANCH:
+      case CTR_TYPE_NONTAKEN_BRANCH: {
+        if (b.kind != "branch") {
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e,
+              "CFG kind=" + b.kind + " but trace says BRANCH")});
+          res.valid = false;
+          break;
+        }
+        bool ok = std::find(b.targets.begin(), b.targets.end(), e.to) !=
+                   b.targets.end();
+        if (!ok) {
+          char buf[160];
+          std::snprintf(buf, sizeof(buf),
+              "BRANCH to 0x%lx not in CFG targets {0x%lx, 0x%lx}",
+              (unsigned long)e.to,
+              (unsigned long)(b.targets.size() > 0 ? b.targets[0] : 0),
+              (unsigned long)(b.targets.size() > 1 ? b.targets[1] : 0));
+          res.violations.push_back({f_idx, i, format_violation(f_idx, i, e, buf)});
+          res.valid = false;
+        }
+        break;
+      }
+
+      case CTR_TYPE_EXCEPTION:
+      case CTR_TYPE_INTERRUPT:
+      case CTR_TYPE_TRAP_RET:
+      case CTR_TYPE_CO_ROUTINE_SWAP:
+        /* Asynchronous events; not control-flow integrity violations
+         * by themselves.  Conservatively reset the shadow stack since
+         * trap/return mangles ra. */
+        shadow.clear();
+        break;
+
+      default:
+        break;
+    }
+  }
 }
 
 CfgCheckResult check_trace(const struct monitor_report& r,
@@ -161,201 +349,135 @@ CfgCheckResult check_trace(const struct monitor_report& r,
   for (int i = 0; i < 32; i++)
     if (r.expected_binary_hash[i]) { report_hash_zero = false; break; }
 
+  bool binary_ok = true;
   if (!report_hash_zero &&
       std::memcmp(observed, r.expected_binary_hash, 32) != 0) {
-    res.violations.push_back({0,
+    res.violations.push_back({0, 0,
         "binary hash differs from report.expected_binary_hash"});
-    res.valid = false;
+    binary_ok = false;
   }
   if (cfg.binary_hash.size() == 32 &&
       std::memcmp(observed, cfg.binary_hash.data(), 32) != 0) {
-    res.violations.push_back({0, "binary hash differs from CFG description"});
-    res.valid = false;
+    res.violations.push_back({0, 0,
+        "binary hash differs from CFG description"});
+    binary_ok = false;
   }
   res.binary_hash_status = bytes_to_hex(observed, 32);
 
-  if (!res.valid) return res;  /* don't walk the trace if we don't trust it */
+  if (!binary_ok) {
+    /* A wrong binary makes every downstream comparison meaningless: this
+     * is a concrete mismatch, not merely thin evidence, so it is INVALID. */
+    res.verdict = CfgVerdict::INVALID;
+    res.valid   = false;
+    return res;
+  }
 
-  /* Step 2: time reorder. */
-  auto trace = reorder_by_wrptr(r);
+  /* Step 2: walk every captured frame.  Any single frame containing a
+   * violation marks the whole report INVALID; entries_checked and
+   * entries_skipped accumulate across frames.  We also fold in the
+   * coverage/loss metadata that the Trace Contract judges. */
+  uint32_t fc = r.frame_count;
+  if (fc > MONITOR_FRAMES_MAX) fc = MONITOR_FRAMES_MAX;
+  res.frames_present = fc;
+  for (uint32_t f = 0; f < fc; f++) {
+    const struct monitor_frame& fr = r.frames[f];
+    uint32_t ec = fr.entry_count > MAX_ROP_ENTRIES ? MAX_ROP_ENTRIES
+                                                    : fr.entry_count;
+    res.captured += ec;
+    /* The SM's snapshot saw `depth` branches but the frame only ships a
+     * bounded subset; the surplus was dropped before it reached us. */
+    if (fr.depth > ec) res.dropped += (uint64_t)(fr.depth - ec);
+    if (fr.depth >= CTR_SNAPSHOT_MAX_ENTRIES) res.frames_ring_saturated++;
+    if (fr.entry_count >= MAX_ROP_ENTRIES) res.any_frame_truncated = true;
+    check_one_frame(f, fr, cfg, res);
+  }
 
-  /* Step 3: shadow-stack walk. */
-  std::vector<uint64_t> shadow;
-
-  for (uint32_t i = 0; i < trace.size(); i++) {
-    const auto& e = trace[i];
-
-    /* Skip out-of-scope entries (kernel branches, traps).  This is
-     * coarse: any branch whose source is outside the daemon's .text
-     * is treated as "not described by the vendor's CFG". */
-    if (e.from < cfg.text_base ||
-        e.from >= cfg.text_base + cfg.text_size) {
-      res.entries_skipped++;
-      /* Reset shadow stack on trap/exception markers since the kernel
-       * exit/entry path mangles ra -- we cannot rely on prior call
-       * frames after that. */
-      if (e.type == CTR_TYPE_EXCEPTION || e.type == CTR_TYPE_INTERRUPT ||
-          e.type == CTR_TYPE_TRAP_RET)
-        shadow.clear();
-      continue;
-    }
-    res.entries_checked++;
-
-    auto it = cfg.branches.find(e.from);
-    if (it == cfg.branches.end()) {
-      res.violations.push_back({i, format_violation(i, e,
-          "no CFG branch at this PC -- code path not in static analysis")});
-      res.valid = false;
-      continue;
-    }
-    const CfgBranch& b = it->second;
-
-    switch (e.type) {
-      case CTR_TYPE_DIRECT_CALL: {
-        if (b.kind != "call") {
-          res.violations.push_back({i, format_violation(i, e,
-              "CFG kind=" + b.kind + " but trace says DIRECT_CALL")});
-          res.valid = false;
-          break;
-        }
-        if (b.target != e.to) {
-          char buf[128];
-          std::snprintf(buf, sizeof(buf),
-              "DIRECT_CALL target mismatch: CFG=0x%lx observed=0x%lx",
-              (unsigned long)b.target, (unsigned long)e.to);
-          res.violations.push_back({i, format_violation(i, e, buf)});
-          res.valid = false;
-          break;
-        }
-        shadow.push_back(b.ret_addr);
-        break;
+  /* Phase C (#7 freshness): the largest gap between consecutive
+   * preserved samples bounds the blind window in which an attack could
+   * hide unobserved.  Compute it from the frames' capture timestamps so
+   * the Trace Contract can reject evidence with too coarse a sampling. */
+  {
+    std::vector<uint64_t> ts;
+    ts.reserve(fc);
+    for (uint32_t f = 0; f < fc; f++) ts.push_back(r.frames[f].mtime);
+    std::sort(ts.begin(), ts.end());
+    if (ts.size() >= 2) {
+      res.obs_span = ts.back() - ts.front();
+      for (size_t k = 1; k < ts.size(); k++) {
+        uint64_t g = ts[k] - ts[k - 1];
+        if (g > res.max_gap) res.max_gap = g;
       }
-
-      case CTR_TYPE_INDIRECT_CALL: {
-        if (b.kind != "indirect_call") {
-          res.violations.push_back({i, format_violation(i, e,
-              "CFG kind=" + b.kind + " but trace says INDIRECT_CALL")});
-          res.valid = false;
-          break;
-        }
-        bool ok = std::find(b.possible_targets.begin(),
-                             b.possible_targets.end(), e.to) !=
-                  b.possible_targets.end();
-        if (!ok) {
-          char buf[160];
-          std::snprintf(buf, sizeof(buf),
-              "INDIRECT_CALL to 0x%lx not in CFG possible_targets (%zu candidates)",
-              (unsigned long)e.to, b.possible_targets.size());
-          res.violations.push_back({i, format_violation(i, e, buf)});
-          res.valid = false;
-        }
-        shadow.push_back(b.ret_addr);
-        break;
-      }
-
-      case CTR_TYPE_RETURN: {
-        if (b.kind != "ret") {
-          res.violations.push_back({i, format_violation(i, e,
-              "CFG kind=" + b.kind + " but trace says RETURN")});
-          res.valid = false;
-          break;
-        }
-        if (shadow.empty()) {
-          /* Window started mid-execution -- legitimate return whose
-           * matching call happened before our snapshot.  Tolerate. */
-          break;
-        }
-        uint64_t expected = shadow.back();
-        shadow.pop_back();
-        if (expected != e.to) {
-          char buf[200];
-          std::snprintf(buf, sizeof(buf),
-              "RA HIJACK: shadow stack expected 0x%lx, observed return to 0x%lx (%s)",
-              (unsigned long)expected, (unsigned long)e.to,
-              cfg_function_at(cfg, e.to).c_str());
-          res.violations.push_back({i, format_violation(i, e, buf)});
-          res.valid = false;
-        }
-        break;
-      }
-
-      case CTR_TYPE_DIRECT_JUMP:
-      case CTR_TYPE_OTHER_DIR_JUMP: {
-        if (b.kind != "jump") {
-          res.violations.push_back({i, format_violation(i, e,
-              "CFG kind=" + b.kind + " but trace says DIRECT_JUMP")});
-          res.valid = false;
-          break;
-        }
-        if (b.target != e.to) {
-          char buf[128];
-          std::snprintf(buf, sizeof(buf),
-              "DIRECT_JUMP target mismatch: CFG=0x%lx observed=0x%lx",
-              (unsigned long)b.target, (unsigned long)e.to);
-          res.violations.push_back({i, format_violation(i, e, buf)});
-          res.valid = false;
-        }
-        break;
-      }
-
-      case CTR_TYPE_INDIRECT_JUMP:
-      case CTR_TYPE_OTHER_IND_JUMP: {
-        if (b.kind != "indirect_jump") {
-          res.violations.push_back({i, format_violation(i, e,
-              "CFG kind=" + b.kind + " but trace says INDIRECT_JUMP")});
-          res.valid = false;
-          break;
-        }
-        bool ok = std::find(b.possible_targets.begin(),
-                             b.possible_targets.end(), e.to) !=
-                  b.possible_targets.end();
-        if (!ok) {
-          char buf[160];
-          std::snprintf(buf, sizeof(buf),
-              "INDIRECT_JUMP to 0x%lx not in CFG possible_targets (%zu candidates)",
-              (unsigned long)e.to, b.possible_targets.size());
-          res.violations.push_back({i, format_violation(i, e, buf)});
-          res.valid = false;
-        }
-        break;
-      }
-
-      case CTR_TYPE_TAKEN_BRANCH:
-      case CTR_TYPE_NONTAKEN_BRANCH: {
-        if (b.kind != "branch") {
-          res.violations.push_back({i, format_violation(i, e,
-              "CFG kind=" + b.kind + " but trace says BRANCH")});
-          res.valid = false;
-          break;
-        }
-        bool ok = std::find(b.targets.begin(), b.targets.end(), e.to) !=
-                   b.targets.end();
-        if (!ok) {
-          char buf[160];
-          std::snprintf(buf, sizeof(buf),
-              "BRANCH to 0x%lx not in CFG targets {0x%lx, 0x%lx}",
-              (unsigned long)e.to,
-              (unsigned long)(b.targets.size() > 0 ? b.targets[0] : 0),
-              (unsigned long)(b.targets.size() > 1 ? b.targets[1] : 0));
-          res.violations.push_back({i, format_violation(i, e, buf)});
-          res.valid = false;
-        }
-        break;
-      }
-
-      case CTR_TYPE_EXCEPTION:
-      case CTR_TYPE_INTERRUPT:
-      case CTR_TYPE_TRAP_RET:
-      case CTR_TYPE_CO_ROUTINE_SWAP:
-        /* Asynchronous events; not control-flow integrity violations
-         * by themselves.  Conservatively reset the shadow stack since
-         * trap/return mangles ra. */
-        shadow.clear();
-        break;
-
-      default:
-        break;
     }
   }
+
+  /* Step 3: fail-closed verdict.  A concrete violation is INVALID; an
+   * empty or wholly-out-of-scope trace is INCONCLUSIVE (NOT valid); only
+   * a violation-free trace with at least one in-.text branch checked is
+   * VALID.  The verifier may further downgrade VALID via the Trace
+   * Contract (apply_trace_contract). */
+  if (!res.violations.empty()) {
+    res.verdict = CfgVerdict::INVALID;
+  } else if (res.frames_present == 0) {
+    res.verdict = CfgVerdict::INCONCLUSIVE;
+    res.inconclusive_reason = "no frames captured";
+  } else if (res.entries_checked == 0) {
+    res.verdict = CfgVerdict::INCONCLUSIVE;
+    res.inconclusive_reason =
+        "no in-.text branches were checked (all evidence out of scope)";
+  } else {
+    res.verdict = CfgVerdict::VALID;
+  }
+  res.valid = (res.verdict == CfgVerdict::VALID);
   return res;
+}
+
+const char* cfg_verdict_str(CfgVerdict v) {
+  switch (v) {
+    case CfgVerdict::VALID:        return "VALID";
+    case CfgVerdict::INVALID:      return "INVALID";
+    case CfgVerdict::INCONCLUSIVE: return "INCONCLUSIVE";
+  }
+  return "?";
+}
+
+CfgVerdict apply_trace_contract(CfgCheckResult& res, const TraceContract& c) {
+  /* Never override a violation or an already-inconclusive result, and
+   * never upgrade -- the contract can only make a VALID stricter. */
+  if (res.verdict != CfgVerdict::VALID) return res.verdict;
+
+  std::string why;
+  if (res.frames_present < c.min_frames) {
+    why = "frames " + std::to_string(res.frames_present) +
+          " < min_frames " + std::to_string(c.min_frames);
+  } else if (res.entries_checked < c.min_checked) {
+    why = "checked branches " + std::to_string(res.entries_checked) +
+          " < min_checked " + std::to_string(c.min_checked);
+  } else if (res.dropped > c.max_dropped) {
+    why = "dropped branches " + std::to_string(res.dropped) +
+          " > max_dropped " + std::to_string(c.max_dropped);
+  } else if (c.reject_ring_saturated && res.frames_ring_saturated > 0) {
+    why = std::to_string(res.frames_ring_saturated) +
+          " frame(s) had a saturated CTR ring (older branches lost)";
+  } else if (res.max_gap > c.max_unobserved) {
+    why = "unobserved gap " + std::to_string(res.max_gap) +
+          " > max_unobserved " + std::to_string(c.max_unobserved) +
+          " (blind window an attack could hide in)";
+  } else {
+    double denom = (double)res.entries_checked + (double)res.entries_skipped;
+    double ratio = denom > 0.0 ? (double)res.entries_skipped / denom : 0.0;
+    if (ratio > c.max_skip_ratio) {
+      char buf[96];
+      std::snprintf(buf, sizeof(buf),
+          "out-of-scope ratio %.2f > max_skip_ratio %.2f", ratio,
+          c.max_skip_ratio);
+      why = buf;
+    }
+  }
+
+  if (!why.empty()) {
+    res.verdict = CfgVerdict::INCONCLUSIVE;
+    res.valid   = false;
+    res.inconclusive_reason = "trace contract: " + why;
+  }
+  return res.verdict;
 }

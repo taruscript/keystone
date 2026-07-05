@@ -5,8 +5,26 @@
 #ifdef KEYSTONE_CTR_ENABLED
 
 #include <sbi/riscv_asm.h>
+#include <sbi/sbi_console.h>
 #include <sbi/sbi_string.h>
 #include <sbi/sbi_timer.h>
+
+/* Phase 10 debug: dump the FULL HW CTR ring (all 256 entries) on
+ * EVERY M-mode trap, regardless of satp / fast-path / freeze state.
+ *
+ * Output per trap:
+ *   [SM-ctr] hart<H> satp=0x<S> mt=<T> wrptr=<W> alert=0x<A> ENC|--- WATCH|----
+ *     [  0] 0x<from> -> 0x<to> t<type> [misp]
+ *     [  1] ...
+ *     ... up to 256 valid entries
+ *
+ * Cost: ~5 indirect CSR reads + 1 printf per valid entry per trap.
+ * At ~10 kHz busy-loop syscall rate this can flood the serial console
+ * (~150 MB/s worst case) and starve QEMU; if the guest becomes
+ * unresponsive, flip this back to 0 and rebuild.  The fast-path
+ * skip in ctr_snapshot_take() is unconditionally bypassed while
+ * this is set. */
+#define CTR_FULL_DEBUG  0
 
 /* Phase 1 keeps S-mode out of CTR via these mstateen0 bits.  The mask
  * mirrors the constants used in thread.c's keystone_ctr_init(). */
@@ -73,23 +91,37 @@ static int                 s_alert_evidence_valid;
  *
  * Slot counts:
  *   CTR_WATCH_MAX = 1 satp watchable at a time
- *   K = 1 deepest frame per satp (Phase 9 semantics, strict-`>` so
- *       same-depth busy-loop frames do not retrigger memcpy)
+ *   CTR_WATCH_RING_K latest frames per satp, written round-robin.
+ *       No depth heuristic (the Phase 9 deepest-wins policy is retired):
+ *       the SM stores the last K samples it saw for the watched satp and
+ *       lets the verifier sift through them.  ctr_snapshot_watch_freeze()
+ *       halts the round-robin so the K frames latched at freeze time
+ *       stay put.
  *
- * Total preservation buffer: 1 * sizeof(ctr_snapshot) ~= 6 KiB.
- * Sized so the SM's BSS-induced `_fw_end` does not push OpenSBI's
- * per-hart scratch up onto the sanctum keys at 0x801ff000 (with
- * 4 harts and HART_STACK_SIZE=0x2000, hart 0's scratch sits at
- * `_fw_end + 4*0x2000 - 0x1000`; making this buffer larger walks
- * scratch up into 0x801ff000 and silently corrupts dev_public_key
- * before sm_copy_key runs). */
-#define CTR_WATCH_MAX  1
+ * Total preservation buffer: CTR_WATCH_RING_K * sizeof(ctr_snapshot)
+ * ~= 24 KiB per watched satp.  BSS budget is bounded above by the
+ * kernel image at 0x80200000 (OpenSBI per-hart scratch reaches
+ * `_fw_end + 4*0x2000`); the opensbi-keystone-pre-scratch-save patch
+ * frees us from the sanctum collision, and shrinking
+ * CTR_SNAPSHOT_RING_LEN from 256 to 32 frees ~1.36 MiB which is
+ * where the K=4 ring (and headroom for K up to ~50) comes from. */
+#define CTR_WATCH_MAX      1
+/* K=8: keeps the s_watch buffer compact (8 * sizeof(ctr_snapshot_64ent)
+ * ~= 12 KiB) while still covering enough busy-loop trap window for the
+ * UDP-triggered freeze (running within ~ms of the exploit) to retain
+ * the post-attack sample.  Larger K saturated QEMU during the unfrozen
+ * window; the per-trap slow-path cost in the SM scales with
+ * CTR_SNAPSHOT_MAX_ENTRIES (now 64) not K, but K affects the eapp
+ * fetch loop and report size which compound the host-side delay. */
+#define CTR_WATCH_RING_K   8
 
 struct watch_slot {
-  int                 valid;          /* satp registered for watching   */
-  uint64_t            satp;           /* the satp being watched         */
-  int                 frame_valid;    /* a snapshot is held in `frame`  */
-  struct ctr_snapshot frame;          /* deepest snapshot seen so far   */
+  int                 valid;          /* satp registered for watching      */
+  uint64_t            satp;           /* the satp being watched            */
+  int                 frozen;         /* skip further latching (freeze SBI) */
+  uint32_t            ring_head;      /* next slot to write (mod RING_K)   */
+  uint32_t            ring_count;     /* slots written so far (capped at K)*/
+  struct ctr_snapshot ring[CTR_WATCH_RING_K];
 };
 static struct watch_slot s_watch[CTR_WATCH_MAX];
 
@@ -125,17 +157,21 @@ int ctr_snapshot_watch_register(uint64_t satp)
    * time, so CTR_WATCH_MAX=1 is sufficient. */
   for (uint32_t i = 0; i < CTR_WATCH_MAX; i++) {
     if (!s_watch[i].valid) {
-      s_watch[i].valid       = 1;
-      s_watch[i].satp        = satp;
-      s_watch[i].frame_valid = 0;
+      s_watch[i].valid      = 1;
+      s_watch[i].satp       = satp;
+      s_watch[i].frozen     = 0;
+      s_watch[i].ring_head  = 0;
+      s_watch[i].ring_count = 0;
       return 0;
     }
   }
 
   /* Full: rotate slot 0 to make room. */
-  s_watch[0].valid       = 1;
-  s_watch[0].satp        = satp;
-  s_watch[0].frame_valid = 0;
+  s_watch[0].valid      = 1;
+  s_watch[0].satp       = satp;
+  s_watch[0].frozen     = 0;
+  s_watch[0].ring_head  = 0;
+  s_watch[0].ring_count = 0;
   return 0;
 }
 
@@ -143,27 +179,39 @@ int ctr_snapshot_watch_unregister(uint64_t satp)
 {
   struct watch_slot *w = watch_lookup(satp);
   if (!w) return -1;
-  w->valid       = 0;
-  w->satp        = 0;
-  w->frame_valid = 0;
+  w->valid      = 0;
+  w->satp       = 0;
+  w->frozen     = 0;
+  w->ring_head  = 0;
+  w->ring_count = 0;
   return 0;
 }
 
-/* Update the per-satp preserved frame for a watched satp. */
+int ctr_snapshot_watch_freeze(uint64_t satp)
+{
+  struct watch_slot *w = watch_lookup(satp);
+  if (!w) return -1;
+  w->frozen = 1;
+  return 0;
+}
+
+/* Update the per-satp preserved ring for a watched satp.  Round-robin
+ * always-overwrite: the latest sample lands at ring[ring_head], which
+ * advances mod CTR_WATCH_RING_K.  No depth heuristic.  When frozen
+ * (ctr_snapshot_watch_freeze) the ring is locked: whatever K frames
+ * were latched at freeze time stay put. */
 static void preserve_watched_snapshot(struct watch_slot *w,
                                        const struct ctr_snapshot *src)
 {
   if (src->depth == 0)
     return;       /* empty trap window, ignore */
+  if (w->frozen)
+    return;       /* ring locked by SBI_SM_CTR_SNAPSHOT_FREEZE */
 
-  /* Strict-greater overwrite: a daemon producing many same-depth
-   * frames (busy syscall loop, CTR full) would otherwise trigger
-   * a 6 KiB memcpy on every trap.  Locking in the first deepest
-   * frame keeps the cost paid once per satp. */
-  if (!w->frame_valid || src->depth > w->frame.depth) {
-    sbi_memcpy(&w->frame, src, sizeof(*src));
-    w->frame_valid = 1;
-  }
+  sbi_memcpy(&w->ring[w->ring_head], src, sizeof(*src));
+  w->ring_head = (w->ring_head + 1u) % CTR_WATCH_RING_K;
+  if (w->ring_count < CTR_WATCH_RING_K)
+    w->ring_count++;
 }
 
 const struct ctr_snapshot *
@@ -171,8 +219,41 @@ ctr_snapshot_get_preserved_for_satp(uint64_t satp)
 {
   if (satp == 0) return (const struct ctr_snapshot *)0;
   struct watch_slot *w = watch_lookup(satp);
-  if (!w || !w->frame_valid) return (const struct ctr_snapshot *)0;
-  return &w->frame;
+  if (!w || w->ring_count == 0) return (const struct ctr_snapshot *)0;
+  /* Backwards-compatible single-frame API: return the most recent
+   * ring entry (the slot just before ring_head, mod RING_K).  Phase
+   * 10 verifiers that want all K frames use
+   * ctr_snapshot_get_preserved_slot() instead. */
+  uint32_t newest = (w->ring_head + CTR_WATCH_RING_K - 1u) % CTR_WATCH_RING_K;
+  return &w->ring[newest];
+}
+
+/* Return ring slot `slot` (0..ring_count-1) where slot 0 is the
+ * OLDEST captured frame and slot ring_count-1 is the most recent.
+ * NULL if `slot` is beyond what's currently latched.  Used by the
+ * Phase 10 multi-frame attest path: the eapp walks 0..ring_count-1
+ * and packs each into the report so the verifier can CFG-check the
+ * full window the SM observed under this satp. */
+const struct ctr_snapshot *
+ctr_snapshot_get_preserved_slot(uint64_t satp, uint32_t slot)
+{
+  if (satp == 0) return (const struct ctr_snapshot *)0;
+  struct watch_slot *w = watch_lookup(satp);
+  if (!w || slot >= w->ring_count) return (const struct ctr_snapshot *)0;
+  /* When the ring has wrapped, ring_head is the position of the
+   * OLDEST slot.  When still filling (ring_count < K), oldest is at
+   * index 0 of the array. */
+  uint32_t oldest = (w->ring_count == CTR_WATCH_RING_K) ? w->ring_head : 0u;
+  uint32_t idx    = (oldest + slot) % CTR_WATCH_RING_K;
+  return &w->ring[idx];
+}
+
+uint32_t ctr_snapshot_get_preserved_count(uint64_t satp)
+{
+  if (satp == 0) return 0;
+  struct watch_slot *w = watch_lookup(satp);
+  if (!w) return 0;
+  return w->ring_count;
 }
 
 /* Read one CTR entry through SISELECT/SIREG{,2,3}.  Mirrors the helper
@@ -215,6 +296,63 @@ static uint32_t snapshot_check_baseline(void)
   return flags;
 }
 
+#if CTR_FULL_DEBUG
+/* Walk all 256 HW CTR ring slots and printf each valid entry.  Does
+ * NOT touch SCTRSTATUS or any SM-side ring -- pure observation.
+ * Called once per trap from ctr_snapshot_take() while CTR_FULL_DEBUG
+ * is enabled. */
+static void ctr_debug_dump_all(uint64_t satp, uint64_t mtime, uint32_t wrptr,
+                                uint32_t alert_flags, int is_enclave, int watched)
+{
+  sbi_printf("[SM-ctr] hart%u satp=0x%lx mt=%lu wrptr=%u alert=0x%x %s %s\n",
+             (unsigned int)current_hartid(),
+             (unsigned long)satp, (unsigned long)mtime, wrptr, alert_flags,
+             is_enclave ? "ENC" : "---",
+             watched   ? "WATCH" : "----");
+  for (uint32_t i = 0; i < 256; i++) {
+    struct rop_ctr_entry e;
+    if (snapshot_read_entry(i, &e))
+      sbi_printf("  [%3u] 0x%lx -> 0x%lx t%u%s\n",
+                 i, (unsigned long)e.from, (unsigned long)e.to,
+                 e.type, e.flags ? " misp" : "");
+  }
+}
+#endif
+
+/* Phase C (#7): guaranteed sampling floor.  The per-trap hook already
+ * samples on every M-mode trap, but a malicious S-mode could suppress
+ * timer interrupts (tickless + no syscalls) to open a blind window in
+ * which an attack executes unobserved.  While a target is being watched,
+ * clamp the machine-timer deadline so a timer interrupt -- and therefore
+ * a snapshot -- always fires within CTR_SAMPLE_FLOOR_TICKS, regardless of
+ * what S-mode requested.  We only pull the deadline IN (never push it
+ * out), so Linux's own timer is never lost: it just receives an early,
+ * spurious timer interrupt and re-arms.
+ *
+ * QEMU virt ACLINT MTIMER layout (sstc=false in this config, so the timer
+ * is the CLINT rather than stimecmp): mtimecmp[hart] at 0x2004000+8*hart.
+ * This address is platform-specific to the prototype's QEMU target. */
+#define CTR_SAMPLE_FLOOR_TICKS 100000ULL   /* ~10 ms at the 10 MHz QEMU mtime */
+
+/* Registered as OpenSBI's keystone_ctr_timer_clamp (see the
+ * opensbi-keystone-ctr-timer-clamp patch): while a target is actively
+ * watched, clamp every timer deadline the firmware arms to at most
+ * now+floor, so a machine-timer interrupt -- and therefore a CTR snapshot
+ * -- always fires within the floor even if S-mode requests a far-future
+ * timer and then runs tickless.  Returns next_event unchanged when
+ * nothing is being watched, so normal operation is untouched. */
+static unsigned long long ctr_timer_clamp(unsigned long long next_event)
+{
+  for (uint32_t i = 0; i < CTR_WATCH_MAX; i++) {
+    if (s_watch[i].valid && !s_watch[i].frozen) {
+      unsigned long long floor =
+          (unsigned long long)sbi_timer_value() + CTR_SAMPLE_FLOOR_TICKS;
+      return (next_event > floor) ? floor : next_event;
+    }
+  }
+  return next_event;
+}
+
 void ctr_snapshot_take(void)
 {
   /* Phase 10: triage on every trap.  Three reasons to do the FULL
@@ -238,7 +376,31 @@ void ctr_snapshot_take(void)
   int      is_enclave   = cpu_is_enclave_context();
   struct watch_slot *w  = is_enclave ? (struct watch_slot *)0
                                       : watch_lookup(cur_satp);
-  int      need_full    = is_enclave || w || (alert_flags != CTR_ALERT_NONE);
+  /* Phase 10: once the watch is frozen, the preserve ring is locked
+   * and nothing will look at the current sample, so reading 256 CTR
+   * entries on every trap is pure overhead.  Drop straight to the
+   * fast path -- this keeps the busy-loop syscall rate (~10 kHz)
+   * from saturating QEMU when the watch is registered for the
+   * daemon. */
+  int      watch_active = (w && !w->frozen);
+  int      need_full    = is_enclave || watch_active
+                          || (alert_flags != CTR_ALERT_NONE);
+
+#if CTR_FULL_DEBUG
+  /* Debug: dump the full 256-entry HW ring on EVERY trap, before any
+   * SCTRSTATUS reset, regardless of fast/slow path.  Read wrptr here
+   * (not in the slow-path block below) so the dump always has it. */
+  {
+    uint32_t debug_wrptr = (uint32_t)(csr_read(CSR_SCTRSTATUS)
+                                       & SCTRSTATUS_WRPTR_MASK);
+    ctr_debug_dump_all(cur_satp, sbi_timer_value(), debug_wrptr,
+                        alert_flags, is_enclave, watch_active);
+  }
+  /* Force the slow path while debugging so the SM-side ring and the
+   * preserve buffer keep recording too -- otherwise the orchestration
+   * sees nothing at attest time. */
+  need_full = 1;
+#endif
 
   if (!need_full) {
     /* Fast path: discard the current CTR window and return.  This
@@ -288,9 +450,10 @@ void ctr_snapshot_take(void)
     s_alert_evidence_valid = 1;
   }
 
-  /* Phase 10: preserve into the per-satp watch slot if this trap is
-   * for a registered satp.  Strict-`>` policy is unchanged from
-   * Phase 9 so a busy-loop daemon does not retrigger memcpy. */
+  /* Phase 10: preserve into the per-satp watch slot if this trap is for
+   * a registered satp.  Round-robin always-overwrite (no depth gate): the
+   * slot keeps the last CTR_WATCH_RING_K samples for the watched satp;
+   * ctr_snapshot_watch_freeze() locks the ring at attack time. */
   if (w)
     preserve_watched_snapshot(w, slot);
 
@@ -322,10 +485,14 @@ const struct ctr_snapshot *ctr_snapshot_get(uint32_t idx)
  * trap handler invokes it at the entry of every trap (timer, ecall,
  * IPI, exception), giving the SM near-continuous CTR sampling. */
 extern void (*keystone_ctr_on_trap)(void);
+extern unsigned long long (*keystone_ctr_timer_clamp)(unsigned long long);
 
 void ctr_snapshot_register_mtimer_hook(void)
 {
   keystone_ctr_on_trap = ctr_snapshot_take;
+  /* Phase C (#7): clamp firmware timer deadlines to the sampling floor
+   * whenever a target is watched, so S-mode cannot open a blind window. */
+  keystone_ctr_timer_clamp = ctr_timer_clamp;
 }
 
 #endif /* KEYSTONE_CTR_ENABLED */

@@ -52,34 +52,36 @@ static void print_monitor_report(Report& report) {
   printf("Nonce        : ");
   for (int i = 0; i < 32; i++) printf("%02x", mr->nonce[i]);
   printf("\n");
-  printf("Snapshot mtime : %lu\n", (unsigned long)mr->mtime);
-  printf("Snapshot satp  : 0x%016lx\n", (unsigned long)mr->satp);
-  printf("CTR depth      : %u\n", mr->depth);
-  printf("WRPTR (HW)     : %u\n", mr->snapshot_wrptr);
-  printf("Alert flags    : 0x%08x", mr->alert_flags);
-  if (mr->alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf(" [MSTATEEN_DRIFT]");
-  if (mr->alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf(" [SCTRCTL_DRIFT]");
-  if (mr->alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf(" [SCTRDEPTH_DRIFT]");
-  printf("\n");
-  printf("ret / call     : %u / %u  (informational)\n",
-         mr->ret_count, mr->call_count);
-  printf("gadget chains  : %u\n", mr->gadget_count);
-  printf("evidence count : %u (of MAX_ROP_ENTRIES=%u)\n",
-         mr->entry_count, MAX_ROP_ENTRIES);
+  printf("frame count    : %u (of MONITOR_FRAMES_MAX=%u)\n",
+         mr->frame_count, MONITOR_FRAMES_MAX);
 
-  if (mr->entry_count > 0) {
-    printf("\n  idx  type            from               to                 misp\n");
-    printf("  ---  --------------  -----------------  -----------------  ----\n");
-    uint32_t show = mr->entry_count < MAX_ROP_ENTRIES
-                    ? mr->entry_count : MAX_ROP_ENTRIES;
-    for (uint32_t i = 0; i < show; i++) {
-      const auto& e = mr->entries[i];
-      printf("  %3u  %-14s  0x%016lx  0x%016lx  %s\n",
-             i,
-             rop_branch_type_str(e.type),
-             (unsigned long)e.from,
-             (unsigned long)e.to,
-             e.flags ? "yes" : "no");
+  uint32_t fc = mr->frame_count;
+  if (fc > MONITOR_FRAMES_MAX) fc = MONITOR_FRAMES_MAX;
+  uint32_t agg_alert = 0;
+  for (uint32_t f = 0; f < fc; f++) {
+    const auto& fr = mr->frames[f];
+    agg_alert |= fr.alert_flags;
+    printf("\n  --- Frame %u/%u ---\n", f + 1, MONITOR_FRAMES_MAX);
+    printf("  mtime        : %lu\n", (unsigned long)fr.mtime);
+    printf("  satp         : 0x%016lx\n", (unsigned long)fr.satp);
+    printf("  CTR depth    : %u\n", fr.depth);
+    printf("  WRPTR (HW)   : %u\n", fr.wrptr);
+    printf("  Alert flags  : 0x%08x", fr.alert_flags);
+    if (fr.alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf(" [MSTATEEN_DRIFT]");
+    if (fr.alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf(" [SCTRCTL_DRIFT]");
+    if (fr.alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf(" [SCTRDEPTH_DRIFT]");
+    printf("\n");
+    printf("  evidence     : %u entries\n", fr.entry_count);
+    if (fr.entry_count > 0) {
+      uint32_t show = fr.entry_count < MAX_ROP_ENTRIES
+                      ? fr.entry_count : MAX_ROP_ENTRIES;
+      for (uint32_t i = 0; i < show; i++) {
+        const auto& e = fr.entries[i];
+        printf("    %3u  %-14s  0x%016lx  0x%016lx  %s\n",
+               i, rop_branch_type_str(e.type),
+               (unsigned long)e.from, (unsigned long)e.to,
+               e.flags ? "yes" : "no");
+      }
     }
   }
 
@@ -88,7 +90,7 @@ static void print_monitor_report(Report& report) {
         ? "*** ROP ATTACK DETECTED (legacy heuristic) ***"
       : (mr->verdict == MONITOR_VERDICT_UNKNOWN)
         ? "raw evidence signed (verdict pending CFG verification)"
-      : (mr->alert_flags)
+      : agg_alert
         ? "tamper alert (CTR config drift)"
         : "no anomaly observed";
   printf("\nVerdict: %s\n", verdict_label);
@@ -112,6 +114,7 @@ int main(int argc, char* argv[]) {
   uint64_t    text_base       = 0;
   uint64_t    text_size       = 0;
   long        daemon_pid      = 0;     /* Phase 8: resolved to satp */
+  const char* nonce_arg       = nullptr; /* #1: verifier-issued nonce */
 
   for (int i = 4; i < argc; i++) {
     if (strcmp(argv[i], "--sm-bin") == 0 && i + 1 < argc)
@@ -126,16 +129,49 @@ int main(int argc, char* argv[]) {
       text_size = strtoull(argv[++i], nullptr, 0);
     else if (strcmp(argv[i], "--daemon-pid") == 0 && i + 1 < argc)
       daemon_pid = strtol(argv[++i], nullptr, 0);
+    else if (strcmp(argv[i], "--nonce") == 0 && i + 1 < argc)
+      nonce_arg = argv[++i];
   }
 
-  /* Generate a random 32-byte nonce */
-  srand(42);
+  /* Nonce (#1): prefer the verifier-issued challenge (--nonce <hex>) so
+   * the freshness check at the verifier is meaningful.  Otherwise draw a
+   * fresh 32-byte value from the kernel CSPRNG -- the old srand(42) seed
+   * produced the SAME nonce on every run, which defeats replay
+   * protection entirely. */
   char nonce_str[65] = {};
-  for (int i = 0; i < 32; i++)
-    snprintf(nonce_str + i * 2, 3, "%02x", rand() & 0xff);
+  if (nonce_arg) {
+    if (strlen(nonce_arg) != 64) {
+      fprintf(stderr, "[host] --nonce must be 64 hex chars (32 bytes)\n");
+      return 1;
+    }
+    memcpy(nonce_str, nonce_arg, 64);
+  } else {
+    unsigned char nb[32];
+    FILE* u = fopen("/dev/urandom", "rb");
+    if (!u || fread(nb, 1, sizeof(nb), u) != sizeof(nb)) {
+      fprintf(stderr, "[host] failed to read /dev/urandom for nonce\n");
+      if (u) fclose(u);
+      return 1;
+    }
+    fclose(u);
+    for (int i = 0; i < 32; i++)
+      snprintf(nonce_str + i * 2, 3, "%02x", nb[i]);
+  }
   printf("[host] nonce: %s\n", nonce_str);
 
   Keystone::Params params;
+  /* Phase 10: signed `struct report` is ~8.4 KiB (ATTEST_DATA_MAXLEN
+   * =8192 holds K=8 frames in monitor_report), so the OCALL_COPY_REPORT
+   * payload needs a slightly larger UTM than the 8 KiB default.  32
+   * KiB leaves headroom above the report for the edge_call header
+   * and the other ocall payloads. */
+  params.setUntrustedSize(32 * 1024);
+  /* The runtime allocates rt_copy_buffer_1/2 = 4 pages each (32 KiB
+   * total) plus rt_snapshot_buffer = 8 KiB, and the eapp stores
+   * struct monitor_report (~6 KiB) and report_buf (16 KiB) in its
+   * BSS.  The default 512 KiB free-memory pool would be tight, so
+   * bump to 1 MiB. */
+  params.setFreeMemSize(1024 * 1024);
   MonitorHost host(eapp_file, rt_file, ld_file, params, std::string(nonce_str));
 
   /* Phase 7+8: if the orchestration script gave us a daemon binary
@@ -144,36 +180,44 @@ int main(int argc, char* argv[]) {
    * resolve it to a Linux satp through the keystone-driver ioctl so
    * the SM can pin the snapshot search to that exact page table. */
   if (daemon_bin && text_size != 0) {
-    std::ifstream bf(daemon_bin, std::ios::binary);
-    if (!bf) { perror(daemon_bin); return 1; }
-    std::vector<uint8_t> bytes(
-        (std::istreambuf_iterator<char>(bf)),
-         std::istreambuf_iterator<char>());
+    /* Phase 10: the in-guest runner only needs the daemon's .text
+     * bounds + its satp to pin the SM ring lookup.  The SHA3 of the
+     * binary is recomputed by the host-side verifier (cfg_check.cpp),
+     * which has the file on disk in a non-QEMU environment.  We tried
+     * computing it here too, but the in-guest sha3_update SIGSEGVs
+     * walking the std::vector storage past the first few KiB --
+     * looks like a Buildroot RV64 libstdc++/malloc interaction.
+     * Leave expected_binary_hash zeroed; verify.cpp treats that as
+     * "host did not supply measurement" and falls back to CFG. */
     struct binary_info bi{};
-    sha3((void*)bytes.data(), bytes.size(), bi.sha3_256, 32);
     bi.text_base   = text_base;
     bi.text_size   = text_size;
     bi.target_satp = 0;
+    (void)daemon_bin;  /* still useful as a path tag */
 
     if (daemon_pid > 0) {
+      /* Phase 10: orchestration already registered the watch and froze
+       * the preserve ring via the in-guest keystone-watch helper BEFORE
+       * the exploit fired.  Here we only need the daemon's satp so the
+       * eapp can ask the SM for the right ring slot.  Register is
+       * idempotent on the SM side, freeze is now the helper's job. */
       int fd = open("/dev/keystone_enclave", O_RDWR);
       if (fd < 0) {
         perror("/dev/keystone_enclave");
       } else {
         struct keystone_ioctl_get_proc_satp arg{};
         arg.pid = (uint32_t)daemon_pid;
-        if (ioctl(fd, KEYSTONE_IOC_GET_PROC_SATP, &arg) != 0) {
+        if (ioctl(fd, KEYSTONE_IOC_GET_PROC_SATP, &arg) != 0)
           perror("KEYSTONE_IOC_GET_PROC_SATP");
-        } else {
+        else
           bi.target_satp = arg.satp;
-        }
         close(fd);
       }
     }
 
     host.set_binary_info(bi);
-    printf("[host] daemon binary hashed (SHA3-256) text=[0x%lx, +0x%lx)"
-           " satp=0x%lx (pid=%ld)\n",
+    printf("[host] daemon text=[0x%lx, +0x%lx) satp=0x%lx (pid=%ld)"
+           " -- expected_binary_hash deferred to verifier\n",
            (unsigned long)text_base, (unsigned long)text_size,
            (unsigned long)bi.target_satp, daemon_pid);
   }

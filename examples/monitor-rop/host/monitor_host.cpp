@@ -70,8 +70,12 @@ void MonitorHost::handle_get_binary_info(SharedBuf& sb) {
 void MonitorHost::dispatch(void* shbuf) {
   auto* ec = reinterpret_cast<struct edge_call*>(shbuf);
   uintptr_t base = reinterpret_cast<uintptr_t>(shbuf);
-  /* buffer length is the full UTM region; use a conservative 4 KiB view */
-  SharedBuf sb(base, 4096, ec);
+  /* Buffer length matches the 32 KiB UTM region configured in
+   * runner.cpp via setUntrustedSize().  Sized to hold a signed
+   * `struct report` (~8.4 KiB with ATTEST_DATA_MAXLEN=8192, i.e.
+   * K=8 frames in monitor_report) plus the edge_call header and
+   * margin for the other ocall payloads. */
+  SharedBuf sb(base, 32 * 1024, ec);
 
   switch (ec->call_id) {
     case OCALL_GET_NONCE:        handle_get_nonce(sb);        break;
