@@ -24,13 +24,14 @@
 
 #ifdef KEYSTONE_CTR_ENABLED
 
-/* SM-private ring depth.  256 slots * sizeof(ctr_snapshot) ~= 1.5 MiB
- * which fits inside KEYSTONE_SMM_SIZE (2 MiB).  At ~100 Hz MTI sampling
- * this gives roughly 2.5 s of history -- enough for a host-side
- * orchestration script (SSH dispatch, exploit, then monitor-rop) to
- * fetch a snapshot taken while the targeted untrusted process was
- * still mid-ROP. */
-#define CTR_SNAPSHOT_RING_LEN      256
+/* SM-private global ring depth.  Phase 10 cut this from 256 to 32:
+ * the per-satp watch buffer (see ctr_snapshot.c) now retains attack
+ * frames specifically for the targeted daemon, so the global ring no
+ * longer needs to hold seconds of history for fallback lookup.  At
+ * 32 slots the ring uses ~200 KiB instead of ~1.5 MiB, freeing BSS
+ * room for a multi-frame s_watch[] ring without overlapping either
+ * the sanctum region or the Linux kernel image. */
+#define CTR_SNAPSHOT_RING_LEN      32
 
 /* Capture one CTR snapshot into the next ring slot.  Walks every CTR
  * entry index, skips invalid ones, records satp and mtime, and verifies
@@ -58,13 +59,25 @@ uint32_t ctr_snapshot_last_alert(void);
  * when the SM has never seen an alert since boot. */
 const struct ctr_snapshot *ctr_snapshot_get_preserved_alert(void);
 
-/* Phase 9/10: returns the preserved snapshot for the given watched
- * satp, or NULL when no slot matches.  Each registered satp keeps
- * its deepest snapshot ever seen so attack-rich frames are not
- * crowded out by quieter follow-up samples (see ctr_snapshot.c for
- * the eviction policy). */
+/* Phase 9/10: returns the MOST RECENT preserved snapshot for the
+ * given watched satp, or NULL when nothing has been captured.  The
+ * preserve ring holds the last K samples (see CTR_WATCH_RING_K in
+ * ctr_snapshot.c); SM no longer applies any depth-based heuristic,
+ * so the captured frame is exactly what the hardware reported at
+ * the moment that watch was active.  Combine with
+ * ctr_snapshot_watch_freeze() from the orchestration side to lock
+ * the ring at a specific point in attack time. */
 const struct ctr_snapshot *
 ctr_snapshot_get_preserved_for_satp(uint64_t satp);
+
+/* Phase 10 multi-frame attest: walk the per-satp preserve ring.
+ * slot=0 is the OLDEST captured frame, slot=count-1 is the newest.
+ * Use ctr_snapshot_get_preserved_count(satp) to learn how many
+ * slots are filled.  Returns NULL when slot is out of range. */
+const struct ctr_snapshot *
+ctr_snapshot_get_preserved_slot(uint64_t satp, uint32_t slot);
+uint32_t
+ctr_snapshot_get_preserved_count(uint64_t satp);
 
 /* Phase 10: explicit watch list for the per-satp preserve buffer.
  * The keystone-driver calls register() as a side effect of
@@ -73,6 +86,15 @@ ctr_snapshot_get_preserved_for_satp(uint64_t satp);
  * cost on this satp".  Returns 0 on success, -1 on bad input. */
 int ctr_snapshot_watch_register(uint64_t satp);
 int ctr_snapshot_watch_unregister(uint64_t satp);
+
+/* Phase 10: freeze the preserved snapshot for a watched satp.  After
+ * this call SM still reads CTR on traps for that satp (so the global
+ * s_ring keeps moving) but stops overwriting the preserved frame --
+ * whatever was last latched at freeze time stays put.  Used by the
+ * orchestration to lock in evidence before busy-loop activity buries
+ * the attack window.  Returns 0 on success, -1 if satp is not
+ * registered. */
+int ctr_snapshot_watch_freeze(uint64_t satp);
 
 /* Register ctr_snapshot_take() as the OpenSBI per-trap hook
  * (see patches/opensbi/opensbi-keystone-ctr-mtimer-hook.patch).

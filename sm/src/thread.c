@@ -61,6 +61,11 @@
 static inline void ctr_init_mmode_owned(void)
 {
   csr_clear(CSR_MSTATEEN0, SMSTATEEN0_CTR | SMSTATEEN0_SVSLCT);
+  /* Force every S-mode satp access and SFENCE.VMA through M-mode.  The
+   * trap-entry hook snapshots and resets CTR before the emulated satp
+   * write takes effect, so one snapshot window cannot span two distinct
+   * page-table roots. */
+  csr_set(CSR_MSTATUS, MSTATUS_TVM);
   csr_write(CSR_SCTRDEPTH,  SCTRDEPTH_MAX);
   csr_write(CSR_SCTRCTL,    CTRCTL_U_ENABLE);
   csr_write(CSR_SCTRSTATUS, 0);

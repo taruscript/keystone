@@ -47,7 +47,7 @@ static size_t g_out_pos;
  * The eapp's normal path was exiting before reaching the first debug ocall in
  * attest_and_report(); using static storage avoids a multi-kilobyte frame here.
  */
-static char   g_report_buf[2048];
+static char   g_report_buf[KEYSTONE_REPORT_SIZE];
 
 static const char g_save_id[] = "SCROFANOTESERVIC";
 

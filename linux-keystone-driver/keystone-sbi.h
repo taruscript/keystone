@@ -21,4 +21,11 @@ struct sbiret sbi_sm_resume_enclave(unsigned long eid);
  * daemon's address space without an extra round-trip. */
 struct sbiret sbi_sm_ctr_watch_register(unsigned long satp);
 
+/* Phase 10: lock the SM's per-satp preserved frame in place.  After
+ * this call the SM stops latching new snapshots for the watched
+ * satp; whatever was captured last stays put.  The orchestration
+ * uses this to stop busy-loop activity from burying the attack
+ * window before monitor-rop reads the frame. */
+struct sbiret sbi_sm_ctr_snapshot_freeze(unsigned long satp);
+
 #endif

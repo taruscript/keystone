@@ -27,6 +27,8 @@ echo "[run-from-host] log: $RUN_LOG (truncated)"
 
 KEYSTONE_PORT="${KEYSTONE_PORT:-9821}"
 DAEMON_PORT="${DAEMON_PORT:-17777}"
+WATCH_PORT="${WATCH_PORT:-17778}"          # Phase 10: keystone-watch UDP
+WATCH_DELAY="${WATCH_DELAY:-0.0005}"       # seconds between exploit and freeze
 GUEST_USER="${GUEST_USER:-root}"
 GUEST_PASS="${GUEST_PASS:-sifive}"
 GUEST_HOST="${GUEST_HOST:-127.0.0.1}"
@@ -58,6 +60,9 @@ SSH '
     for pid in $(ps | awk "/vuln-server/ && !/awk/ {print \$1}"); do
       kill -9 "$pid" 2>/dev/null || true
     done
+    for pid in $(ps | awk "/keystone-watch/ && !/awk/ {print \$1}"); do
+      kill -9 "$pid" 2>/dev/null || true
+    done
     sleep 0.3
     cd /tmp/rop/pkg
     nohup ./vuln-server >daemon.out 2>daemon.err </dev/null &
@@ -75,19 +80,66 @@ if [[ -z "$ROP_STEP" || -z "$WIN" ]]; then
 fi
 echo "[host]   rop_step=$ROP_STEP win=$WIN"
 
-echo "[host] 3. firing exploit.py"
-python3 "$SCRIPT_DIR/exploit.py" 127.0.0.1 "$DAEMON_PORT" "$ROP_STEP" "$WIN" || true
+# Phase 10: resolve daemon PID NOW (was previously fetched after the
+# exploit fired) so we can register the SM watch and start the in-guest
+# freeze listener before the attack window opens.
+DAEMON_PID=$(SSH 'ps | awk "/vuln-server/ && !/awk/ {print \$1; exit}"')
+DAEMON_PID="${DAEMON_PID//[$'\t\r\n ']/}"
+if [[ -z "$DAEMON_PID" ]]; then
+    echo "[host] failed to read daemon PID from ps" >&2
+    exit 1
+fi
+echo "[host]   daemon pid=$DAEMON_PID"
+
+echo "[host] 2.5 starting in-guest keystone-watch (auto-registers daemon pid + UDP listener)"
+# The helper takes the daemon PID as the second listen arg and runs
+# KEYSTONE_IOC_GET_PROC_SATP (= register watch) synchronously at startup,
+# THEN binds the UDP socket.  Doing both in-process shrinks the
+# unfrozen window to just the exploit propagation + WATCH_DELAY -- no
+# extra UDP register round-trip and no Python startup overhead.
+SSH "cd /tmp/rop/pkg && nohup ./keystone-watch listen $WATCH_PORT $DAEMON_PID \
+       >watch.out 2>watch.err </dev/null &"
+sleep 0.3     # give the listener time to register + bind
+
+if [[ "${BENIGN:-0}" = "1" ]]; then
+    # Phase 10 baseline run: just hand the daemon a normal short message
+    # so handle() does its read+echo and returns through main()'s accept
+    # loop without overflowing the buffer.  The captured CTR trace should
+    # contain only legitimate edges -- the vendor verifier expects
+    # BEHAVIOR_OK.
+    echo "[host] 3. sending benign request (no exploit, BENIGN=1)"
+    python3 -c "
+import socket
+s = socket.socket()
+s.connect(('127.0.0.1', $DAEMON_PORT))
+s.sendall(b'hello\n')
+print('[host] benign payload sent')
+s.close()
+"
+else
+    echo "[host] 3. firing exploit.py"
+    python3 "$SCRIPT_DIR/exploit.py" 127.0.0.1 "$DAEMON_PORT" "$ROP_STEP" "$WIN" || true
+fi
+
+echo "[host] 3.5 fast-path freeze via UDP (WATCH_DELAY=${WATCH_DELAY}s)"
+# The freeze must arrive at the SM within ~K trap periods (~6 ms at
+# K=64 + ~10 kHz busy-loop) of the attack so the slots holding the
+# attack RETs aren't overwritten.  WATCH_DELAY accounts for TCP exploit
+# propagation + ROP chain execution + first M-mode trap that samples
+# CTR into the ring.
+sleep "$WATCH_DELAY"
+python3 -c "
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.sendto(b'freeze $DAEMON_PID', ('127.0.0.1', $WATCH_PORT))
+"
 
 echo "[host] 4. dumping daemon stdout/stderr (proves whether win() ran)"
 SSH 'echo "--- daemon.err ---" && cat /tmp/rop/pkg/daemon.err 2>/dev/null;
      echo "--- daemon.out ---" && cat /tmp/rop/pkg/daemon.out 2>/dev/null;
-     echo "--- ps ---" && ps | grep vuln-server | grep -v grep || true' \
+     echo "--- watch.err ---"  && cat /tmp/rop/pkg/watch.err  2>/dev/null;
+     echo "--- ps ---" && ps | grep -E "vuln-server|keystone-watch" | grep -v grep || true' \
      | tee /tmp/untrusted-rop-daemon.ps
-
-# Phase 8: pull the daemon's PID out of the ps line so we can resolve
-# its satp via the new keystone-driver ioctl.
-DAEMON_PID=$(awk '/vuln-server/ && !/awk/ {print $1; exit}' /tmp/untrusted-rop-daemon.ps)
-echo "[host]   daemon pid=${DAEMON_PID:-?}"
 
 echo "[host] 5. extracting monitor-rop in guest (without auto-running its package script)"
 SSH '
@@ -119,8 +171,8 @@ SSH "cd /tmp/mon/pkg && ./monitor-verify report.json \
         --cfg /tmp/rop/pkg/vuln-server.cfg.json \
         --binary /tmp/rop/pkg/vuln-server" | tee /tmp/untrusted-rop-verify.out
 
-echo "[host] 7. cleaning up daemon"
-SSH 'for pid in $(ps | awk "/vuln-server/ && !/awk/ {print \$1}"); do
+echo "[host] 7. cleaning up daemon + watch listener"
+SSH 'for pid in $(ps | awk "/vuln-server|keystone-watch/ && !/awk/ {print \$1}"); do
        kill -9 "$pid" 2>/dev/null || true
      done'
 

@@ -49,7 +49,6 @@ static inline void context_switch_to_enclave(struct sbi_trap_regs* regs,
   swap_prev_state(&enclaves[eid].threads[0], regs, 1);
   swap_prev_mepc(&enclaves[eid].threads[0], regs, regs->mepc);
   swap_prev_mstatus(&enclaves[eid].threads[0], regs, regs->mstatus);
-
   uintptr_t interrupts = 0;
   csr_write(mideleg, interrupts);
 
@@ -75,6 +74,10 @@ static inline void context_switch_to_enclave(struct sbi_trap_regs* regs,
     // enclave will only have physical addresses in the first run
     csr_write(satp, 0);
   }
+  /* TVM is an M-mode CFA invariant, not host state.  Apply it after the
+   * first-run mstatus initialization above, which replaces the whole saved
+   * value. */
+  regs->mstatus |= MSTATUS_TVM;
 
   switch_vector_enclave();
 
@@ -112,6 +115,7 @@ static inline void context_switch_to_host(struct sbi_trap_regs *regs,
   swap_prev_state(&enclaves[eid].threads[0], regs, return_on_resume);
   swap_prev_mepc(&enclaves[eid].threads[0], regs, regs->mepc);
   swap_prev_mstatus(&enclaves[eid].threads[0], regs, regs->mstatus);
+  regs->mstatus |= MSTATUS_TVM;
 
   switch_vector_host();
 

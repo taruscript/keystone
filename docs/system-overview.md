@@ -1,5 +1,10 @@
 # System Overview — CTR-driven CFA on Keystone
 
+> **Security status (2026-07-06):** このoverviewのdata flowは実装説明として
+> 有効だが、malicious kernelに対するend-to-end保証は未成立である。監査済みの
+> trap経路、反例、部分修正、残存制約は
+> [`cfa-security-audit.md`](./cfa-security-audit.md)を参照。
+
 このドキュメントは Phase 1〜9 で構築された現状の実装を「今これがどう
 動いているか」という視点でまとめた **READ-THIS-FIRST** 用。歴史的経緯
 や設計議論は触れず、現コードベースの構造・データフロー・確認手順に

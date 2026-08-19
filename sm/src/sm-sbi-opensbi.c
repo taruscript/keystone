@@ -88,8 +88,16 @@ static int sbi_ecall_keystone_enclave_handler(unsigned long extid, unsigned long
                                                   regs->a4,
                                                   out_val);
       break;
+    case SBI_SM_GET_CTR_WATCH_FRAME:
+      retval = sbi_sm_get_ctr_watch_frame(regs->a0, regs->a1,
+                                           regs->a2, regs->a3,
+                                           out_val);
+      break;
     case SBI_SM_CTR_WATCH_REGISTER:
       retval = sbi_sm_ctr_watch_register(regs->a0);
+      break;
+    case SBI_SM_CTR_SNAPSHOT_FREEZE:
+      retval = sbi_sm_ctr_snapshot_freeze(regs->a0);
       break;
     case SBI_SM_TAMPER_SIM:
       retval = sbi_sm_tamper_sim();

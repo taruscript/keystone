@@ -52,6 +52,15 @@ get_ctr_snapshot_by_range(void *dest, size_t dest_size,
 
 /* see syscall.h */
 int
+get_ctr_watch_frame(void *dest, size_t dest_size,
+                      uintptr_t target_satp, unsigned int slot,
+                      size_t *out_count) {
+  return SYSCALL_5(RUNTIME_SYSCALL_GET_CTR_WATCH_FRAME,
+      dest, dest_size, target_satp, (uintptr_t)slot, out_count);
+}
+
+/* see syscall.h */
+int
 tamper_sim(void) {
   return SYSCALL_0(RUNTIME_SYSCALL_TAMPER_SIM);
 }

@@ -10,6 +10,7 @@
 #include <sbi/sbi_misaligned_ldst.h>
 #include <sbi/sbi_timer.h>
 #include <sbi/sbi_trap.h>
+#include "ctr_snapshot.h"
 
 static void sbi_trap_error(const char *msg, int rc,
 				      ulong mcause, ulong mtval, ulong mtval2,
@@ -87,6 +88,13 @@ void sbi_trap_handler_keystone_enclave(struct sbi_trap_regs *regs)
 	ulong mcause = csr_read(CSR_MCAUSE);
 	ulong mtval = csr_read(CSR_MTVAL), mtval2 = 0, mtinst = 0;
 	struct sbi_trap_info trap;
+
+#ifdef KEYSTONE_CTR_ENABLED
+	/* The host trap vector calls the OpenSBI hook before dispatch.  Enclave
+	 * context uses this private vector, so close its CTR window here too;
+	 * this is required before TVM emulates an enclave-runtime satp write. */
+	ctr_snapshot_take();
+#endif
 
 	if (misa_extension('H')) {
 		mtval2 = csr_read(CSR_MTVAL2);

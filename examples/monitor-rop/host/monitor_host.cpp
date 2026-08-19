@@ -40,7 +40,32 @@ bool SharedBuf::setup_wrapped_ret(const void* data, size_t size) {
 /* ── MonitorHost ────────────────────────────────────────────────────────── */
 
 void MonitorHost::handle_get_nonce(SharedBuf& sb) {
-  if (sb.setup_wrapped_ret(nonce_.c_str(), nonce_.size() + 1))
+  /* runner.cpp stores the challenge in its CLI representation (64 hex
+   * characters), while the signed report and verifier use the decoded
+   * 32-byte value.  Passing the ASCII string made --expect-nonce compare
+   * binary bytes against ASCII and reject every otherwise-fresh report. */
+  unsigned char decoded[32];
+  if (nonce_.size() != 64) {
+    sb.set_bad_ptr();
+    return;
+  }
+  for (size_t i = 0; i < sizeof(decoded); i++) {
+    auto nibble = [](char c) -> int {
+      if (c >= '0' && c <= '9') return c - '0';
+      if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+      if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+      return -1;
+    };
+    int hi = nibble(nonce_[2 * i]);
+    int lo = nibble(nonce_[2 * i + 1]);
+    if (hi < 0 || lo < 0) {
+      sb.set_bad_ptr();
+      return;
+    }
+    decoded[i] = static_cast<unsigned char>((hi << 4) | lo);
+  }
+
+  if (sb.setup_wrapped_ret(decoded, sizeof(decoded)))
     sb.set_ok();
   else
     sb.set_bad_ptr();

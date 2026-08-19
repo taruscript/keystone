@@ -1,0 +1,10 @@
+{
+  "_comment": "Vendor policy file.  Customer's attestation report is checked against everything here.",
+  "device_pubkey_hex": "0faad4ff01178583baa588966f7c1ff32564dd17d7dc2b46cb50a84a69270b4c",
+  "expected_sm_hash_hex": null,
+  "expected_enclave_hash_hex": null,
+  "expected_binary_hash_hex": null,
+  "cfg_path": "/tmp/untrusted-rop-cfg.json",
+  "_tolerance_comment": "Baseline noise from CFG extractor gaps (_start, libc init paths the disassembler can't enumerate).  Benign runs of the demo typically show 0-5 such violations; the ROP run shows 20+.  Violations <= this threshold are treated as BEHAVIOR_OK.",
+  "violation_tolerance": 10
+}

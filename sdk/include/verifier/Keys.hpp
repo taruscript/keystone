@@ -8,7 +8,11 @@
 
 typedef unsigned char byte;
 
-#define ATTEST_DATA_MAXLEN 1024
+/* Phase 10: bumped from 1024 to 8192 so the verifier-side struct
+ * report_t can carry struct monitor_report v2 with K=8 frames
+ * (~6 KiB).  Must stay in sync with the SM-side define in
+ * sm/src/enclave.h. */
+#define ATTEST_DATA_MAXLEN 8192
 #define MDSIZE 64
 #define SIGNATURE_SIZE 64
 #define PUBLIC_KEY_SIZE 32

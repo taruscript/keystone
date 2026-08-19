@@ -2,6 +2,8 @@ project(untrusted-rop C)
 
 set(daemon_bin   vuln-server)
 set(daemon_src   vuln/server.c)
+set(watch_bin    keystone-watch)
+set(watch_src    keystone-watch.c)
 set(package_name "untrusted-rop.ke")
 
 # The package script just unpacks the bundle; the user starts the
@@ -16,6 +18,15 @@ target_compile_options(${daemon_bin} PRIVATE
   -O0 -fno-stack-protector -no-pie)
 target_link_options(${daemon_bin} PRIVATE
   -static -no-pie -fno-stack-protector)
+
+# Phase 10: in-guest helper that issues KEYSTONE_IOC_{GET_PROC_SATP,
+# FREEZE_PROC_SATP} via either a CLI or a UDP listener.  The orchestration
+# uses the UDP path because SSH command dispatch is too slow to fire the
+# freeze within the SM's K=64 ring rotation window (~6 ms in QEMU).
+add_executable(${watch_bin} ${watch_src})
+target_link_options(${watch_bin} PRIVATE -static)
+target_include_directories(${watch_bin}
+  PRIVATE ${KEYSTONE_SDK_DIR}/include)
 
 # Phase 7: extract the vendor-side CFG description right after the
 # daemon links.  cfg_extract.py shells out to riscv64 objdump.  We let
@@ -37,7 +48,9 @@ add_keystone_package(${daemon_bin}-package
   "${package_script}"
   ${daemon_bin}
   ${daemon_cfg}
+  ${watch_bin}
   ${CMAKE_CURRENT_SOURCE_DIR}/exploit.py
   ${CMAKE_CURRENT_SOURCE_DIR}/README.md)
 
+add_dependencies(${daemon_bin}-package ${watch_bin})
 add_dependencies(examples ${daemon_bin}-package)

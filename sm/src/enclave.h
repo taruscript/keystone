@@ -17,7 +17,12 @@
 // Special target platform header, set by configure script
 #include TARGET_PLATFORM_HEADER
 
-#define ATTEST_DATA_MAXLEN  1024
+/* Phase 10: bumped from 1024 to 8192 to fit struct monitor_report v2
+ * with MONITOR_FRAMES_MAX=8 (sizeof ~= 6096 bytes).  Verifier-side
+ * sdk/include/verifier/Keys.hpp must stay in sync.  Ed25519 signing
+ * handles arbitrary data lengths so the bump is just a buffer-size
+ * change. */
+#define ATTEST_DATA_MAXLEN  8192
 /* TODO: does not support multithreaded enclave yet */
 #define MAX_ENCL_THREADS 1
 
@@ -123,6 +128,10 @@ unsigned long get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
                                           uint64_t  target_satp,
                                           unsigned long *out_found,
                                           enclave_id eid);
+unsigned long get_ctr_watch_frame(uintptr_t dest, uintptr_t dest_size,
+                                    uint64_t  target_satp, uint32_t slot,
+                                    unsigned long *out_count,
+                                    enclave_id eid);
 // attestation
 unsigned long validate_and_hash_enclave(struct enclave* enclave);
 // TODO: These functions are supposed to be internal functions.

@@ -23,6 +23,15 @@ python3 -m http.server
 
 # Keystone 開発メモ
 
+## Resale-CFA
+
+- [`resale-cfa-v2.md`](./resale-cfa-v2.md) — 中古取引向けの新設計。
+  悪意ある Linux の per-`satp` sampling は使わず、fresh nonce 後に
+  vendor 測定済み診断 enclave を SM 所有 CTR transaction として完全採取する。
+  購入時・購入後を同一 `policy_hash` で判定し、欠損は fail-closed にする。
+- [`../tools/resale-cfa-model/`](../tools/resale-cfa-model/) — freshness、
+  device/policy binding、CTR ring/drain、三値判定を検証する実行可能モデル。
+
 ## ビルド
 
 ### 基本ビルド（QEMU generic 64bit）

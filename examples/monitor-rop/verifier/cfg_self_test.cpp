@@ -75,8 +75,10 @@ static void print_result(const CfgCheckResult& res) {
   printf("  captured    : %llu\n", (unsigned long long)res.captured);
   printf("  checked     : %u\n", res.entries_checked);
   printf("  skipped     : %u\n", res.entries_skipped);
+  printf("  unverified ret: %u\n", res.unverifiable_returns);
   printf("  dropped     : %llu\n", (unsigned long long)res.dropped);
   printf("  ring sat.   : %u\n", res.frames_ring_saturated);
+  printf("  frame window full: %s\n", res.frame_window_full ? "yes" : "no");
   printf("  violations  : %zu\n", res.violations.size());
   size_t cap = res.violations.size() < 8 ? res.violations.size() : 8;
   for (size_t i = 0; i < cap; i++)
@@ -291,6 +293,50 @@ int main(int argc, char* argv[]) {
     printf("  obs_span    : %llu\n  max_gap     : %llu\n",
            (unsigned long long)res.obs_span, (unsigned long long)res.max_gap);
     expect_verdict(res, CfgVerdict::VALID);
+  }
+
+  /* Case 9: adversarial frame boundary between a legitimate CALL and a
+   * poisoned RET.  The old checker reset its shadow stack at frame 1, saw
+   * an empty stack for the RET, skipped the target check, and returned
+   * VALID because both entries still counted as checked.  Independent
+   * frames carry no authenticated shadow-stack continuity, so the sound
+   * result is INCONCLUSIVE. */
+  {
+    struct monitor_report r;
+    zero_report(&r);
+    r.verdict     = MONITOR_VERDICT_UNKNOWN;
+    r.frame_count = 2;
+
+    r.frames[0].depth       = 1;
+    r.frames[0].entry_count = 1;
+    r.frames[0].wrptr       = 1;
+    r.frames[0].entries[0] =
+        {hex(main_call_pc), hex(handle_addr), CTR_TYPE_DIRECT_CALL, 0};
+
+    r.frames[1].depth       = 1;
+    r.frames[1].entry_count = 1;
+    r.frames[1].wrptr       = 1;
+    r.frames[1].entries[0] =
+        {hex(handle_ret_pc), hex(rop_step), CTR_TYPE_RETURN, 0};
+
+    printf("\n--- case: boundary-split poisoned return ---\n");
+    auto res = check_trace(r, cfg, bin);
+    print_result(res);
+    expect_verdict(res, CfgVerdict::INCONCLUSIVE);
+  }
+
+  /* Case 10: an exception/interrupt marker also destroys the observed
+   * call-stack prefix.  A later RET must not become VALID merely because
+   * some other in-scope branches met min_checked. */
+  {
+    std::vector<rop_ctr_entry> split;
+    split.push_back({hex(main_call_pc), hex(handle_addr),
+                     CTR_TYPE_DIRECT_CALL, 0});
+    split.push_back({0x1, 0x2, CTR_TYPE_EXCEPTION, 0});
+    split.push_back({hex(handle_ret_pc), hex(rop_step),
+                     CTR_TYPE_RETURN, 0});
+    run_case("exception-reset poisoned return", cfg, bin, split,
+             CfgVerdict::INCONCLUSIVE);
   }
 
   printf("\n==== self-test %s (%d failure%s) ====\n",

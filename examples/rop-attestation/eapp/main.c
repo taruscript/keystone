@@ -22,10 +22,12 @@
 #define OCALL_COPY_REPORT  1
 #define OCALL_GET_NONCE    2
 
-/* Report buffer is sized to hold the full Keystone report struct.
- * struct report = enclave_report(MDSIZE+8+1024+64) + sm_report + dev_pubkey
- * ≈ 1216 bytes.  Use 2048 for safety. */
-#define REPORT_BUFSIZE 2048
+/* Bytes of the signed report handed to the host via OCALL_COPY_REPORT.
+ * The report buffer itself is sized KEYSTONE_REPORT_SIZE (~8.5 KiB with
+ * ATTEST_DATA_MAXLEN=8192, sm/src/enclave.h); shipping the full report to
+ * the host is a separate change, so keep the original 2048-byte host
+ * plumbing here. */
+#define REPORT_SHIP_BYTES 2048
 
 /*
  * Simulate normal computation.  CTR records every call/return/branch here,
@@ -102,11 +104,13 @@ int main(void) {
     req.nonce[i] = nonce[i];
 
   /* ── Step 5: Request signed attestation + CTR analysis from SM ───── */
-  char report_buf[REPORT_BUFSIZE];
+  /* Must hold a full signed report (KEYSTONE_REPORT_SIZE); static so the
+   * ~8.5 KiB report does not blow the enclave stack. */
+  static char report_buf[KEYSTONE_REPORT_SIZE];
   attest_enclave(report_buf, &req, sizeof(req));
 
   /* ── Step 6: Return report to host for forwarding to verifier ─────── */
-  ocall(OCALL_COPY_REPORT, report_buf, REPORT_BUFSIZE, 0, 0);
+  ocall(OCALL_COPY_REPORT, report_buf, REPORT_SHIP_BYTES, 0, 0);
 
   EAPP_RETURN(0);
 }

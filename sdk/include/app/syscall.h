@@ -76,6 +76,15 @@ get_ctr_snapshot_by_range(void *dest, size_t dest_size,
                             uintptr_t range_lo, uintptr_t range_hi,
                             size_t *out_found, uintptr_t target_satp);
 
+/* Phase 10 multi-frame: fetch one frame from the SM's per-satp
+ * preserve ring.  slot=0 is the oldest captured frame.  *out_count
+ * receives the total slot count so the caller can loop 0..count-1.
+ * Returns 0 on success, non-zero when slot is out of range. */
+int
+get_ctr_watch_frame(void *dest, size_t dest_size,
+                      uintptr_t target_satp, unsigned int slot,
+                      size_t *out_count);
+
 /* Step C: ask the SM to simulate a CTR-config tamper attempt.  Available
  * only when the SM was built with KEYSTONE_DEBUG_TAMPER_SIM=1; production
  * builds return SBI_ERR_SM_NOT_IMPLEMENTED, which the caller can ignore.

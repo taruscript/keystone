@@ -19,6 +19,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <signal.h>
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
@@ -40,24 +41,56 @@ void rop_step(void) {
 }
 
 /* End of the chain: a visible side-effect so we know the exploit
- * actually ran, then keep the process burning U-mode + tripping
- * syscalls so its satp continues to land in fresh SM-ring snapshots.
+ * actually ran, then block in pause() so the daemon stops emitting
+ * U-mode branches.
  *
- * Why not pause()?  pause() blocks in the kernel and the daemon
- * generates no further U-mode traps, so its satp gets evicted from
- * the SM ring within ~250ms (the ring rotates at multi-kHz from
- * timer/IPI traps).  Phase 8 wires the host's pid->satp resolution
- * through to a SM-side filter, but a satp the SM cannot see in any
- * ring slot is no use.  Sustaining a tight busy loop with frequent
- * syscalls keeps a daemon-tagged snapshot continuously available. */
+ * Why pause() (Phase 10): the orchestration registers this satp on the
+ * SM's explicit watch list via KEYSTONE_IOC_GET_PROC_SATP BEFORE the
+ * exploit fires.  Once registered, the SM preserves snapshots for that
+ * satp regardless of whether the daemon is in U-mode -- watch-slot
+ * lifetime is decoupled from the rotating global snapshot ring.  The
+ * daemon no longer needs to stay alive in U-mode to "advertise" itself.
+ *
+ * Why NOT a busy loop (Phase 7 era choice): a tight ~10 kHz branch
+ * loop fills the HW CTR ring (256 deep) every ~25 ms, overwriting the
+ * ROP RET sequence before any SM trap can sample it.  Empirically with
+ * the previous `for (i<100000) x++; getpid()` loop: 240/240 captured
+ * entries were that inner loop's backward branch and zero ROP RETs
+ * survived to the report.
+ *
+ * After write+pause: the very last U-mode branches the daemon
+ * executes are handle()'s epilogue RET (the first ROP gadget), the
+ * rop_step chain, win()'s prologue, and the write/pause syscall
+ * preludes.  Those stay in the HW CTR ring until the next M-mode trap
+ * (timer tick, IPI from the freeze SBI, etc.) samples them into the
+ * SM's preserve ring.  The verifier then sees real CTR_TYPE_RETURN
+ * entries whose targets are not call-sites in the CFG. */
 __attribute__((noinline, noreturn))
 void win(void) {
     write(1, "*** ROP REACHED win() ***\n", 27);
-    volatile unsigned long x = 0;
-    for (;;) {
-        for (int i = 0; i < 100000; i++) x++;
-        (void)getpid();   /* triggers a trap; SM samples CTR */
-    }
+    for (;;)
+        pause();
+}
+
+/* Benign workload helpers.  Pure, in-.text computation: a DIRECT_CALL
+ * to benign_step and its matching RETURN every iteration, plus the
+ * loop's conditional branch.  Every edge is a legal CFG edge, so a
+ * non-attacked device that runs this produces a TRACE VALID frame --
+ * the "accept" (b=True) path of the vendor certificate protocol.  This
+ * mirrors the rationale in win()'s comment: the SM's preserve ring is
+ * sampled on watched-satp traps while this loop runs, so the frozen
+ * frame holds legal control flow rather than a stale/empty window. */
+__attribute__((noinline))
+static int benign_step(int x) {
+    return (x * 1103515245 + 12345) & 0x7fffffff;
+}
+
+__attribute__((noinline))
+static void benign_work(void) {
+    volatile int acc = 0;
+    for (int i = 0; i < 20000000; i++)
+        acc = benign_step(acc + i);
+    (void)acc;
 }
 
 __attribute__((noinline))
@@ -68,10 +101,23 @@ static void handle(int fd) {
     ssize_t n = read(fd, buf, 4096);
     if (n > 0) write(fd, buf, (n > 64) ? 64 : (size_t)n);
     write(fd, "\n", 1);
-    /* On return saved ra is restored from the corrupted stack. */
+    /* Benign request (no overflow): run a sustained legal workload so
+     * the attestation captures a CFG-valid frame.  An overflowing
+     * (attack) request skips this -- handle() returns straight into the
+     * corrupted saved ra and the rop_step chain. */
+    if (n > 0 && n <= 64)
+        benign_work();
+    /* On return saved ra is restored from the (possibly corrupted) stack. */
 }
 
 int main(void) {
+    /* Benign clients (BENIGN=1 path) close right after sending, so the
+     * daemon's reply write() hits a closed peer.  Without this the
+     * default SIGPIPE terminates the daemon, its satp disappears before
+     * attestation, and no frame is captured.  Ignoring SIGPIPE lets the
+     * accept loop survive benign traffic and keep its watched satp. */
+    signal(SIGPIPE, SIG_IGN);
+
     int s = socket(AF_INET, SOCK_STREAM, 0);
     if (s < 0) { perror("socket"); return 1; }
 

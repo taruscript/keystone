@@ -153,8 +153,12 @@ static void check_one_frame(uint32_t f_idx,
   auto trace = reorder_by_wrptr(frame);
 
   /* Shadow stack is per-frame: the K frames are independent samples
-   * separated by unobserved gaps, so a CALL in frame i can never bind
-   * a RET in frame j. */
+   * separated by unobserved gaps, so a CALL in frame i cannot safely bind
+   * a RET in frame j.  Consequently, a RET observed with an empty stack is
+   * not evidence of a legal return: its matching CALL is outside the
+   * authenticated observation window.  Record that loss of semantic
+   * context so the aggregate verdict becomes INCONCLUSIVE rather than
+   * silently accepting the return. */
   std::vector<uint64_t> shadow;
 
   for (uint32_t i = 0; i < trace.size(); i++) {
@@ -233,8 +237,11 @@ static void check_one_frame(uint32_t f_idx,
           break;
         }
         if (shadow.empty()) {
-          /* Window started mid-execution -- legitimate return whose
-           * matching call happened before our snapshot.  Tolerate. */
+          /* The target cannot be checked without the matching CALL.  This
+           * used to be tolerated, which let an attacker place a snapshot
+           * boundary between CALL and a poisoned RET and still obtain
+           * TRACE VALID. */
+          res.unverifiable_returns++;
           break;
         }
         uint64_t expected = shadow.back();
@@ -379,6 +386,10 @@ CfgCheckResult check_trace(const struct monitor_report& r,
   uint32_t fc = r.frame_count;
   if (fc > MONITOR_FRAMES_MAX) fc = MONITOR_FRAMES_MAX;
   res.frames_present = fc;
+  /* ring_count is capped at MONITOR_FRAMES_MAX and the report carries no
+   * total sequence/overwrite counter.  A completely full window therefore
+   * cannot prove whether exactly K or more than K frames were captured. */
+  res.frame_window_full = (fc == MONITOR_FRAMES_MAX);
   for (uint32_t f = 0; f < fc; f++) {
     const struct monitor_frame& fr = r.frames[f];
     uint32_t ec = fr.entry_count > MAX_ROP_ENTRIES ? MAX_ROP_ENTRIES
@@ -424,6 +435,11 @@ CfgCheckResult check_trace(const struct monitor_report& r,
     res.verdict = CfgVerdict::INCONCLUSIVE;
     res.inconclusive_reason =
         "no in-.text branches were checked (all evidence out of scope)";
+  } else if (res.unverifiable_returns != 0) {
+    res.verdict = CfgVerdict::INCONCLUSIVE;
+    res.inconclusive_reason =
+        std::to_string(res.unverifiable_returns) +
+        " return(s) had no observed matching call";
   } else {
     res.verdict = CfgVerdict::VALID;
   }
@@ -458,6 +474,9 @@ CfgVerdict apply_trace_contract(CfgCheckResult& res, const TraceContract& c) {
   } else if (c.reject_ring_saturated && res.frames_ring_saturated > 0) {
     why = std::to_string(res.frames_ring_saturated) +
           " frame(s) had a saturated CTR ring (older branches lost)";
+  } else if (c.reject_frame_window_full && res.frame_window_full) {
+    why = "preserve window is full; frame overwrite cannot be excluded "
+          "without a capture sequence counter";
   } else if (res.max_gap > c.max_unobserved) {
     why = "unobserved gap " + std::to_string(res.max_gap) +
           " > max_unobserved " + std::to_string(c.max_unobserved) +

@@ -48,8 +48,20 @@ sbi_sm_get_ctr_snapshot_by_range(uintptr_t dest, uintptr_t dest_size,
                                    uintptr_t target_satp,
                                    unsigned long *out_found);
 
+/* Phase 10: fetch ring slot `slot` (0=oldest, count-1=newest) from
+ * the per-satp preserve ring.  *out_count receives the total number
+ * of slots filled so the caller can loop 0..count-1.  Returns
+ * SUCCESS when the slot was copied, NOT_FOUND when slot >= count. */
+unsigned long
+sbi_sm_get_ctr_watch_frame(uintptr_t dest, uintptr_t dest_size,
+                             uintptr_t target_satp, uintptr_t slot,
+                             unsigned long *out_count);
+
 unsigned long
 sbi_sm_ctr_watch_register(uintptr_t satp);
+
+unsigned long
+sbi_sm_ctr_snapshot_freeze(uintptr_t satp);
 
 unsigned long
 sbi_sm_tamper_sim(void);

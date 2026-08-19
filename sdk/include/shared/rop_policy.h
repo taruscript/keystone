@@ -88,10 +88,12 @@ struct rop_ctr_entry {
 #define CTR_ALERT_MSTATEEN_DRIFT   (1u << 0)
 #define CTR_ALERT_SCTRCTL_DRIFT    (1u << 1)
 #define CTR_ALERT_SCTRDEPTH_DRIFT  (1u << 2)
-/* (1u << 3) was CTR_ALERT_ROP_LIKELY in Phase 1-3+D; retired in Phase 4
- * when the heuristic moved out of the SM.  Reserved to keep on-wire
- * compatibility with older verifier builds that read this position. */
-#define CTR_ALERT_RESERVED_3       (1u << 3)
+/* Phase 11: mstatus.TVM is the trusted boundary for per-address-space
+ * attribution.  If it is clear, S-mode can change satp without an M-mode
+ * snapshot and every per-satp claim is unsound.  Bit 3 was reserved after
+ * the old ROP heuristic was retired, so reuse it for this structural
+ * baseline check. */
+#define CTR_ALERT_TVM_DRIFT        (1u << 3)
 
 struct ctr_snapshot {
   uint64_t mtime;           /* mtime CSR value at capture                  */

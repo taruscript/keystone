@@ -20,6 +20,14 @@
 static int sm_init_done = 0;
 static int sm_region_id = 0, os_region_id = 0;
 
+/* Default no-op for platforms that don't supply their own.  The
+ * generic (QEMU virt) platform overrides this with a real memcpy
+ * from sanctum_* into the SM's BSS, called from fw_base.S before
+ * OpenSBI's _scratch_init overwrites the sanctum region.  Other
+ * platforms (fpga/ariane, hifive_unmatched) either don't go through
+ * fw_base.S or have no real attestation keys to copy yet. */
+__attribute__((weak)) void sm_save_sanctum(void) { }
+
 #ifndef TARGET_PLATFORM_HEADER
 #error "SM requires a defined platform to build"
 #endif

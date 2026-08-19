@@ -59,11 +59,24 @@ extern byte sm_public_key[PUBLIC_KEY_SIZE];
 extern byte sm_private_key[PRIVATE_KEY_SIZE];
 extern byte dev_public_key[PUBLIC_KEY_SIZE];
 
-void sm_copy_key(void)
+/* Called from OpenSBI's fw_base.S between fw_platform_init and
+ * _scratch_init -- the only window before the per-hart scratch
+ * struct overwrites the sanctum region at 0x801ff000.  After this
+ * runs the bootrom-populated sanctum_* arrays are no longer needed
+ * (the SM keeps its own copies in BSS), so OpenSBI is free to
+ * repurpose that region for scratch + stack. */
+void sm_save_sanctum(void)
 {
   sbi_memcpy(sm_hash, sanctum_sm_hash, MDSIZE);
   sbi_memcpy(sm_signature, sanctum_sm_signature, SIGNATURE_SIZE);
   sbi_memcpy(sm_public_key, sanctum_sm_public_key, PUBLIC_KEY_SIZE);
   sbi_memcpy(sm_private_key, sanctum_sm_secret_key, PRIVATE_KEY_SIZE);
   sbi_memcpy(dev_public_key, sanctum_dev_public_key, PUBLIC_KEY_SIZE);
+}
+
+/* No-op: keys are already copied by sm_save_sanctum() before
+ * OpenSBI scratch init clobbers sanctum.  Reading the sanctum_*
+ * arrays here would memcpy garbage on top of the good keys. */
+void sm_copy_key(void)
+{
 }

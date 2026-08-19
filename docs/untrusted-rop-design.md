@@ -1,5 +1,11 @@
 # Untrusted-Side ROP Attestation 設計書
 
+> **Security status (2026-07-06):** 本文は実装履歴を含むが、悪意ある
+> S-mode OSに対するsecurity claimとしては使用できない。TVM以前のsatp
+> 誤帰属、OS操作可能なwatch/freeze、frame continuity等の監査結果は
+> [`cfa-security-audit.md`](./cfa-security-audit.md)を参照し、同文書の
+> threat model/claim修正文を優先すること。
+
 Keystone 上の **Untrusted Linux プロセス** を対象に CTR (RISC-V Ssctr) を用いた
 ROP 検知と Enclave による署名済みレポート発行を行う設計。
 

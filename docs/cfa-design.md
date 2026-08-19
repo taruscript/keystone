@@ -1,5 +1,11 @@
 # CTR-driven Control-Flow Attestation 設計書
 
+> **Security status (2026-07-06):** 本文中の完了・`TRACE VALID`という記述は、
+> 悪意あるS-mode OSに対する完全なper-process CFAを意味しない。satp帰属、
+> frame境界、capture continuity、watch/freeze権限をコード監査した結果と
+> 実際に保証できる範囲は[`cfa-security-audit.md`](./cfa-security-audit.md)を
+> 優先すること。
+
 `untrusted-rop-design.md` の続編。Phase 1〜3 + C + D で構築した
 「SM が CTR を専有 → snapshot ring → enclave が署名」基盤の上に、
 **ベンダー側が知る正規 CFG と verifier 側で照合する**形で ROP 検知を

@@ -245,7 +245,8 @@ struct Evidence {
    * INVALID trace, a stale nonce, or an untrusted SM must not mint
    * b=True. */
   bool ok() const {
-    return sigs_ok && cfg_valid && agg_alert == 0 && nonce_ok && meas_ok;
+    return sigs_ok && cfg_valid && agg_alert == 0 &&
+           nonce_checked && nonce_ok && meas_checked && meas_ok;
   }
 };
 
@@ -337,10 +338,12 @@ static bool evaluate_validity(const char* report_path, const char* cfg_path,
    * 64-byte SM/enclave measurements, distinct from the 32-byte id_D. */
   byte* sm = report.getSmHash();
   byte* eh = report.getEnclaveHash();
-  ev.meas_checked = !pol.sm_allow.empty() || !pol.enc_allow.empty();
+  /* Both measured components are trust roots.  Supplying only one
+   * allowlist must not silently treat the other component as trusted. */
+  ev.meas_checked = !pol.sm_allow.empty() && !pol.enc_allow.empty();
   if (ev.meas_checked) {
-    bool sm_ok = pol.sm_allow.empty()  || hash_in(pol.sm_allow, sm, MEAS_SIZE);
-    bool eh_ok = pol.enc_allow.empty() || hash_in(pol.enc_allow, eh, MEAS_SIZE);
+    bool sm_ok = hash_in(pol.sm_allow, sm, MEAS_SIZE);
+    bool eh_ok = hash_in(pol.enc_allow, eh, MEAS_SIZE);
     ev.meas_ok = sm_ok && eh_ok;
   }
 

@@ -21,6 +21,7 @@
 #define SBI_SM_RUN_ENCLAVE       2003
 #define SBI_SM_RESUME_ENCLAVE    2005
 #define SBI_SM_CTR_WATCH_REGISTER 2010 /* Phase 10: register a daemon satp */
+#define SBI_SM_CTR_SNAPSHOT_FREEZE 2011 /* Phase 10: stop latching new frames */
 #define FID_RANGE_HOST           2999
 
 /* 3000-3999 are called by enclave */
@@ -32,6 +33,7 @@
 #define SBI_SM_GET_CTR_SNAPSHOTS          3007
 #define SBI_SM_TAMPER_SIM                 3008  /* debug: KEYSTONE_DEBUG_TAMPER_SIM */
 #define SBI_SM_GET_CTR_SNAPSHOT_BY_RANGE  3009
+#define SBI_SM_GET_CTR_WATCH_FRAME        3010 /* Phase 10 ring slot fetch    */
 #define FID_RANGE_ENCLAVE        3999
 
 /* 4000-4999 are experimental */

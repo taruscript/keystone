@@ -29,6 +29,11 @@
 
 extern void exit_enclave(uintptr_t arg0);
 
+/* The SM writes a full `struct report` into rt_copy_buffer_1 on attest;
+ * the bounce buffer must be able to hold it (see KEYSTONE_REPORT_SIZE). */
+_Static_assert(KEYSTONE_REPORT_SIZE <= sizeof(rt_copy_buffer_1),
+               "rt_copy_buffer_1 too small for a signed attestation report");
+
 uintptr_t dispatch_edgecall_syscall(struct edge_syscall* syscall_data_ptr, size_t data_len){
   int ret;
 
@@ -174,13 +179,23 @@ void handle_syscall(struct encl_ctx* ctx)
     ret = handle_copy_from_shared((void*)arg0, arg1, arg2);
     break;
   case(RUNTIME_SYSCALL_ATTEST_ENCLAVE):;
+    if (arg2 > sizeof(rt_copy_buffer_2)) {
+      ret = -1;
+      break;
+    }
     copy_from_user((void*)rt_copy_buffer_2, (void*)arg1, arg2);
 
     ret = sbi_attest_enclave(rt_copy_buffer_1, rt_copy_buffer_2, arg2);
 
-    /* TODO we consistently don't have report size when we need it */
-    copy_to_user((void*)arg0, (void*)rt_copy_buffer_1, 2048);
-    //print_strace("[ATTEST] p1 0x%p->0x%p p2 0x%p->0x%p sz %lx = %lu\r\n",arg0,arg0_trans,arg1,arg1_trans,arg2,ret);
+    /* Copy back exactly the signed `struct report` (KEYSTONE_REPORT_SIZE
+     * bytes, sm/src/enclave.h).  The SM always writes a fixed-size report
+     * into rt_copy_buffer_1, so this is the correct amount regardless of
+     * the signed data_len.  Every caller's report buffer must be at least
+     * KEYSTONE_REPORT_SIZE.  Copying sizeof(rt_copy_buffer_1) (16 KiB)
+     * instead overflowed callers whose report buffer matched the actual
+     * report size rather than the runtime's bounce buffer. */
+    copy_to_user((void*)arg0, (void*)rt_copy_buffer_1,
+                 KEYSTONE_REPORT_SIZE);
     break;
   case(RUNTIME_SYSCALL_GET_SEALING_KEY):;
     /* Stores the key receive structure */
@@ -265,6 +280,32 @@ void handle_syscall(struct encl_ctx* ctx)
       }
       if (arg4) {
         copy_to_user((void *)arg4, &found, sizeof(found));
+      }
+    }
+    break;
+
+  case(RUNTIME_SYSCALL_GET_CTR_WATCH_FRAME):;
+    /* Phase 10 multi-frame: fetch ring slot `slot` from the SM's
+     * per-satp preserve ring.
+     * arg0 = user-space destination (one snapshot)
+     * arg1 = destination buffer size
+     * arg2 = target_satp
+     * arg3 = slot index (0 = oldest)
+     * arg4 = optional user-space pointer to receive the total slot
+     *        count so the eapp can size its loop.              */
+    {
+      uintptr_t count = 0;
+      ret = sbi_get_ctr_watch_frame(rt_snapshot_buffer,
+                                      sizeof(rt_snapshot_buffer),
+                                      arg2, arg3, &count);
+      if (!ret) {
+        size_t copy_bytes = sizeof(struct ctr_snapshot);
+        if (copy_bytes > arg1)
+          copy_bytes = arg1;
+        copy_to_user((void *)arg0, rt_snapshot_buffer, copy_bytes);
+      }
+      if (arg4) {
+        copy_to_user((void *)arg4, &count, sizeof(count));
       }
     }
     break;

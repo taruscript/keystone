@@ -8,9 +8,13 @@
 #include "uaccess.h"
 #include "mm/vm.h"
 
-// Statically allocated copy-buffer
-unsigned char rt_copy_buffer_1[RISCV_PAGE_SIZE];
-unsigned char rt_copy_buffer_2[RISCV_PAGE_SIZE];
+// Statically allocated copy-buffer.  Phase 10: RT_COPY_BUFFER_PAGES (4)
+// pages = 16 KiB, large enough to bounce a signed `struct report`
+// (KEYSTONE_REPORT_SIZE ~= 8.5 KiB with ATTEST_DATA_MAXLEN=8192) without
+// truncation through the runtime attest_enclave path.  The page count
+// lives in rt_util.h; syscall.c static-asserts the report fits here.
+unsigned char rt_copy_buffer_1[RISCV_PAGE_SIZE * RT_COPY_BUFFER_PAGES];
+unsigned char rt_copy_buffer_2[RISCV_PAGE_SIZE * RT_COPY_BUFFER_PAGES];
 
 /* Phase 3: dedicated buffer for ctr_snapshot transfers (~6 KiB each).
  * RISCV_PAGE_SIZE (4 KiB) is too small for one snapshot, so reserve two

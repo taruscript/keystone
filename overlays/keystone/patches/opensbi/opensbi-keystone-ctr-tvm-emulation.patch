@@ -1,0 +1,41 @@
+Route TVM-trapped satp accesses and SFENCE.VMA through the Keystone SM.
+
+The CTR snapshot hook runs at M-mode trap entry.  With mstatus.TVM set by
+the SM, every S-mode satp access becomes an illegal-instruction trap, so
+the hook closes the previous CTR window before the address space changes.
+OpenSBI's generic CSR emulator does not emulate satp, and it does not
+handle TVM-trapped SFENCE.VMA, so publish a narrow post-decode hook for
+the SM.  Returning zero means the SM handled the instruction; any other
+return value falls through to OpenSBI's normal illegal-instruction path.
+
+The call is deliberately placed after OpenSBI has fetched the instruction
+when mtval does not contain it.  TVM traps are not required to provide
+the instruction bits in mtval.
+
+diff --git a/lib/sbi/sbi_illegal_insn.c b/lib/sbi/sbi_illegal_insn.c
+--- a/lib/sbi/sbi_illegal_insn.c
++++ b/lib/sbi/sbi_illegal_insn.c
+@@ -21,6 +21,14 @@
+ 
+ typedef int (*illegal_insn_func)(ulong insn, struct sbi_trap_regs *regs);
+ 
++/*
++ * Keystone TVM emulation hook.  The Security Monitor uses this to mediate
++ * S-mode satp accesses and SFENCE.VMA after its trap-entry CTR snapshot
++ * has closed the old address-space window.  A zero return means handled.
++ */
++int (*keystone_ctr_tvm_emulate)(ulong insn,
++				 struct sbi_trap_regs *regs) = (void *)0;
++
+ static int truly_illegal_insn(ulong insn, struct sbi_trap_regs *regs)
+ {
+ 	struct sbi_trap_info trap;
+@@ -161,5 +169,8 @@ int sbi_illegal_insn_handler(ulong insn, struct sbi_trap_regs *regs)
+ 			return truly_illegal_insn(insn, regs);
+ 	}
+ 
++	if (keystone_ctr_tvm_emulate &&
++	    !keystone_ctr_tvm_emulate(insn, regs))
++		return 0;
+ 	return illegal_insn_table[(insn & 0x7c) >> 2](insn, regs);
+ }

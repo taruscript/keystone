@@ -131,3 +131,25 @@ sbi_get_ctr_snapshot_by_range(void *dest, uintptr_t dest_size,
     *out_found = a1;
   return a0;
 }
+
+/* Phase 10 multi-frame: read ring slot `slot` from the SM's per-satp
+ * preserve ring.  *out_count receives the total filled-slot count so
+ * the caller can stop looping after `count` reads. */
+uintptr_t
+sbi_get_ctr_watch_frame(void *dest, uintptr_t dest_size,
+                          uintptr_t target_satp, uintptr_t slot,
+                          uintptr_t *out_count) {
+  register uintptr_t a0 __asm__("a0") = (uintptr_t)dest;
+  register uintptr_t a1 __asm__("a1") = (uintptr_t)dest_size;
+  register uintptr_t a2 __asm__("a2") = (uintptr_t)target_satp;
+  register uintptr_t a3 __asm__("a3") = (uintptr_t)slot;
+  register uintptr_t a6 __asm__("a6") = SBI_SM_GET_CTR_WATCH_FRAME;
+  register uintptr_t a7 __asm__("a7") = SBI_EXT_EXPERIMENTAL_KEYSTONE_ENCLAVE;
+  __asm__ volatile("ecall"
+                   : "+r"(a0), "+r"(a1)
+                   : "r"(a2), "r"(a3), "r"(a6), "r"(a7)
+                   : "memory");
+  if (out_count)
+    *out_count = a1;
+  return a0;
+}

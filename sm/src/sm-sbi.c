@@ -119,6 +119,33 @@ unsigned long sbi_sm_ctr_watch_register(uintptr_t satp)
 #endif
 }
 
+unsigned long sbi_sm_get_ctr_watch_frame(uintptr_t dest, uintptr_t dest_size,
+                                          uintptr_t target_satp,
+                                          uintptr_t slot,
+                                          unsigned long *out_count)
+{
+#ifdef KEYSTONE_CTR_ENABLED
+  return get_ctr_watch_frame(dest, dest_size, (uint64_t)target_satp,
+                              (uint32_t)slot, out_count,
+                              cpu_get_enclave_id());
+#else
+  if (out_count) *out_count = 0;
+  return SBI_ERR_SM_NOT_IMPLEMENTED;
+#endif
+}
+
+unsigned long sbi_sm_ctr_snapshot_freeze(uintptr_t satp)
+{
+#ifdef KEYSTONE_CTR_ENABLED
+  int rc = ctr_snapshot_watch_freeze((uint64_t)satp);
+  return (rc == 0) ? SBI_ERR_SM_ENCLAVE_SUCCESS
+                    : SBI_ERR_SM_ENCLAVE_ILLEGAL_ARGUMENT;
+#else
+  (void)satp;
+  return SBI_ERR_SM_NOT_IMPLEMENTED;
+#endif
+}
+
 /* Phase 2-5 / Step C: simulate a CTR-config tamper attempt and capture the
  * resulting drift via a snapshot.  Compiled in only with
  * KEYSTONE_DEBUG_TAMPER_SIM=1 so production firmware never carries the

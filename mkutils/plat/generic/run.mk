@@ -10,6 +10,12 @@ QEMU_DEBUG      := -gdb tcp::$(QEMU_DBG_PORT) -S
 # listens on 17777 inside the guest) and any other userspace TCP server
 # we want to exploit from the outside.
 DAEMON_PORT     ?= 17777
+# Phase 10: UDP forward for keystone-watch.  The orchestration sends
+# "freeze <pid>" datagrams here right after the exploit so the SM's
+# preserve ring is locked before the busy-loop overwrites the attack
+# samples.  SSH-dispatched commands are too slow (~50-200 ms) compared
+# to the K=64 ring rotation window (~6 ms in QEMU).
+WATCH_PORT      ?= 17778
 
 QEMU_MEM        ?= 2G
 QEMU_SMP        ?= 4
@@ -31,7 +37,7 @@ QEMU_FLAGS := -m $(QEMU_MEM) -smp $(QEMU_SMP) -nographic \
                 -drive file=$(BUILDROOT_BUILDDIR)/images/rootfs.ext2,format=raw,if=none,id=hd0 \
                 -device virtio-blk-device,drive=hd0 \
                 -append "console=ttyS0 ro root=/dev/vda" \
-                -netdev user,id=net0,net=192.168.100.1/24,dhcpstart=192.168.100.128,hostfwd=tcp:127.0.0.1:$(KEYSTONE_PORT)-:22,hostfwd=tcp:127.0.0.1:$(DAEMON_PORT)-:$(DAEMON_PORT) \
+                -netdev user,id=net0,net=192.168.100.1/24,dhcpstart=192.168.100.128,hostfwd=tcp:127.0.0.1:$(KEYSTONE_PORT)-:22,hostfwd=tcp:127.0.0.1:$(DAEMON_PORT)-:$(DAEMON_PORT),hostfwd=udp:127.0.0.1:$(WATCH_PORT)-:$(WATCH_PORT) \
                 -device virtio-net-device,netdev=net0 \
                 -device virtio-rng-pci \
 

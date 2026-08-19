@@ -1,0 +1,27 @@
+Bump M-mode hart stack from 8 KiB to 16 KiB for the Keystone SM build.
+
+The Phase 10 SM grows BSS substantially (s_ring ~50 KiB, s_watch ~12 KiB)
+which leaves `mswi_hartid2data` sitting in the last 1 KiB of BSS, just
+below hart 3's M-mode stack bottom.  Any stack overflow inside the SM's
+trap-time code path silently clobbers the OpenSBI IPI routing table.
+The next IPI then derefs a garbage pointer (mswi_hartid2data[hart]=5
+observed in practice) and triggers a load-access-fault that OpenSBI
+cannot recover from.
+
+Doubling the per-hart stack to 16 KiB gives the SM trap handlers enough
+headroom for sbi_printf + the snapshot copy path without spilling into
+BSS, and is the smallest change that decouples the diagnostic outcome
+from the SM's BSS sizing.
+
+diff --git a/include/sbi/sbi_platform.h b/include/sbi/sbi_platform.h
+--- a/include/sbi/sbi_platform.h
++++ b/include/sbi/sbi_platform.h
+@@ -132,7 +132,7 @@
+ };
+
+ /** Platform default per-HART stack size for exception/interrupt handling */
+-#define SBI_PLATFORM_DEFAULT_HART_STACK_SIZE	8192
++#define SBI_PLATFORM_DEFAULT_HART_STACK_SIZE	16384
+
+ /** Representation of a platform */
+ struct sbi_platform {

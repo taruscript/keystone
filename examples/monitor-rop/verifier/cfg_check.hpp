@@ -67,9 +67,11 @@ struct CfgCheckResult {
   uint64_t                   captured        = 0;   /* branches shipped across frames */
   uint32_t                   entries_checked = 0;   /* in-.text, CFG-checked          */
   uint32_t                   entries_skipped = 0;   /* outside .text                  */
+  uint32_t                   unverifiable_returns = 0; /* RET without proven CALL      */
   uint64_t                   dropped         = 0;   /* SM depth beyond shipped subset */
   uint32_t                   frames_ring_saturated = 0;   /* HW/SM CTR ring wrapped   */
   bool                       any_frame_truncated = false; /* frame hit MAX_ROP_ENTRIES */
+  bool                       frame_window_full = false;   /* K slots: overwrite unknown */
   uint64_t                   obs_span        = 0;   /* newest-oldest frame mtime (#7) */
   uint64_t                   max_gap         = 0;   /* largest gap between samples (#7)*/
   std::vector<CfgViolation>  violations;
@@ -82,13 +84,16 @@ struct CfgCheckResult {
  * P2).  Anything below these bounds is downgraded to INCONCLUSIVE rather
  * than silently accepted.  Defaults are permissive except for the two
  * structural checks (>=1 frame, >=1 checked branch) which check_trace
- * already enforces unconditionally; tighten via the verifier CLI. */
+ * already enforces unconditionally.  Loss defaults are fail-closed; a
+ * caller may explicitly relax them through verifier policy where the OS is
+ * trusted or availability is preferred over an attestation claim. */
 struct TraceContract {
   uint32_t min_frames            = 1;           /* need >=1 captured frame           */
   uint32_t min_checked           = 1;           /* need >=1 in-.text branch checked   */
   double   max_skip_ratio        = 1.0;         /* skipped/(checked+skipped); 1=off   */
-  uint64_t max_dropped           = UINT64_MAX;  /* max tolerated dropped branches     */
-  bool     reject_ring_saturated = false;       /* wrapped ring => insufficient       */
+  uint64_t max_dropped           = 0;           /* no silently omitted branches       */
+  bool     reject_ring_saturated = true;        /* wrapped ring => insufficient       */
+  bool     reject_frame_window_full = true;     /* K frames: no overwrite counter     */
   /* #7 freshness: largest tolerated gap (in mtime ticks) between two
    * consecutive preserved samples.  A gap beyond this is a blind window
    * in which an attack could hide, so it is fail-closed (INCONCLUSIVE). */

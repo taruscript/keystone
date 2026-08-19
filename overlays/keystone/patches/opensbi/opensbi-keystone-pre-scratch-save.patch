@@ -1,0 +1,45 @@
+Save Keystone sanctum keys before OpenSBI's _scratch_init clobbers them.
+
+The bootrom hands keys to the SM via `sanctum_dev_public_key` and
+friends (placed at 0x801ff000 in the firmware ELF, just above
+_fw_end).  OpenSBI then sets up its per-hart scratch+stack at
+`_fw_end + N*HART_STACK_SIZE`, growing downward.  As the SM's BSS
+grows the eventual scratch top creeps up; once it hits 0x801ff000
+the very first hart's scratch struct overwrites sanctum_*.  The SM
+later calls sm_copy_key() and reads `next_mode=PRV_S=1` where
+dev_public_key[0..7] should be, so the Ed25519 attestation chain
+fails with `device_pubkey` filled in with stale scratch fields.
+
+Move the read to the only safe window: after fw_platform_init has
+returned (so the platform.hart_count load below is unaffected) and
+before _scratch_init starts writing scratch slots.  `sm_save_sanctum`
+is provided by the keystone-sm overlay and just memcpy's the four
+sanctum_* arrays into the SM's BSS copies.  Once that's done the
+sanctum region can be safely repurposed by OpenSBI scratch -- the
+SM never reads the sanctum_* symbols again.
+
+This decouples the BSS budget from the sanctum address, so the
+`s_watch` preservation ring in the SM can grow (latest-K ring +
+freeze SBI) without re-introducing the silent overwrite.
+
+diff --git a/firmware/fw_base.S b/firmware/fw_base.S
+--- a/firmware/fw_base.S
++++ b/firmware/fw_base.S
+@@ -266,6 +266,17 @@
+ 	lw	s7, SBI_PLATFORM_HART_COUNT_OFFSET(a4)
+ 	lw	s8, SBI_PLATFORM_HART_STACK_SIZE_OFFSET(a4)
+ #endif
++
++	/*
++	 * Keystone: read sanctum_* into the SM's BSS NOW, before
++	 * _scratch_init below overwrites the sanctum region with
++	 * per-hart scratch structs.  Caller-saved a0..a4 are still
++	 * needed by _scratch_init's fw_next_* calls so save/restore
++	 * them around the C entry point.
++	 */
++	MOV_5R	s0, a0, s1, a1, s2, a2, s3, a3, s4, a4
++	call	sm_save_sanctum
++	MOV_5R	a0, s0, a1, s1, a2, s2, a3, s3, a4, s4
+
+ 	/* Setup scratch space for all the HARTs*/
+ 	lla	tp, _fw_end

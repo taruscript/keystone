@@ -70,6 +70,7 @@ static void print_monitor_report(Report& report) {
     if (fr.alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf(" [MSTATEEN_DRIFT]");
     if (fr.alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf(" [SCTRCTL_DRIFT]");
     if (fr.alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf(" [SCTRDEPTH_DRIFT]");
+    if (fr.alert_flags & CTR_ALERT_TVM_DRIFT)       printf(" [TVM_DRIFT]");
     printf("\n");
     printf("  evidence     : %u entries\n", fr.entry_count);
     if (fr.entry_count > 0) {

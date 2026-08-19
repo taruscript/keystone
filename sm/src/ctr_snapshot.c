@@ -5,9 +5,11 @@
 #ifdef KEYSTONE_CTR_ENABLED
 
 #include <sbi/riscv_asm.h>
+#include <sbi/riscv_encoding.h>
 #include <sbi/sbi_console.h>
 #include <sbi/sbi_string.h>
 #include <sbi/sbi_timer.h>
+#include <sbi/sbi_trap.h>
 
 /* Phase 10 debug: dump the FULL HW CTR ring (all 256 entries) on
  * EVERY M-mode trap, regardless of satp / fast-path / freeze state.
@@ -288,6 +290,8 @@ static uint32_t snapshot_check_baseline(void)
 
   if (csr_read(CSR_MSTATEEN0) & CTR_BASELINE_MSTATEEN_MASK)
     flags |= CTR_ALERT_MSTATEEN_DRIFT;
+  if (!(csr_read(CSR_MSTATUS) & MSTATUS_TVM))
+    flags |= CTR_ALERT_TVM_DRIFT;
   if (csr_read(CSR_SCTRCTL) != CTRCTL_U_ENABLE)
     flags |= CTR_ALERT_SCTRCTL_DRIFT;
   if ((csr_read(CSR_SCTRDEPTH) & SCTRDEPTH_MASK) != SCTRDEPTH_MAX)
@@ -500,6 +504,83 @@ const struct ctr_snapshot *ctr_snapshot_get(uint32_t idx)
  * IPI, exception), giving the SM near-continuous CTR sampling. */
 extern void (*keystone_ctr_on_trap)(void);
 extern unsigned long long (*keystone_ctr_timer_clamp)(unsigned long long);
+extern int (*keystone_ctr_tvm_emulate)(unsigned long,
+                                       struct sbi_trap_regs *);
+
+/* Return zero when a TVM-trapped instruction was handled, non-zero to
+ * leave it to OpenSBI's normal illegal-instruction path. */
+static int ctr_tvm_emulate(unsigned long insn, struct sbi_trap_regs *regs)
+{
+  unsigned long prev_mode =
+      (regs->mstatus & MSTATUS_MPP) >> MSTATUS_MPP_SHIFT;
+
+  if (prev_mode != PRV_S)
+    return -1;
+
+  /* CSR access encoding: csr[31:20], rs1/zimm[19:15], funct3[14:12],
+   * rd[11:7], SYSTEM opcode 0x73. */
+  if ((insn & 0x7fUL) == 0x73UL && ((insn >> 12) & 0x7UL) != 0) {
+    unsigned long csr_num = insn >> 20;
+    unsigned long funct3 = (insn >> 12) & 0x7UL;
+    unsigned long rs1_num = (insn >> 15) & 0x1fUL;
+    unsigned long rd_num = (insn >> 7) & 0x1fUL;
+    unsigned long old_satp;
+    unsigned long operand;
+    unsigned long new_satp;
+    int do_write;
+
+    if (csr_num != CSR_SATP)
+      return -1;
+
+    old_satp = csr_read(CSR_SATP);
+    operand = (funct3 >= 5) ? rs1_num : ((unsigned long *)regs)[rs1_num];
+    new_satp = old_satp;
+    do_write = 0;
+
+    switch (funct3) {
+      case 1: /* CSRRW */
+      case 5: /* CSRRWI */
+        new_satp = operand;
+        do_write = 1;
+        break;
+      case 2: /* CSRRS */
+      case 6: /* CSRRSI */
+        new_satp = old_satp | operand;
+        do_write = (rs1_num != 0);
+        break;
+      case 3: /* CSRRC */
+      case 7: /* CSRRCI */
+        new_satp = old_satp & ~operand;
+        do_write = (rs1_num != 0);
+        break;
+      default:
+        return -1;
+    }
+
+    if (rd_num != 0)
+      ((unsigned long *)regs)[rd_num] = old_satp;
+    if (do_write)
+      csr_write(CSR_SATP, new_satp);
+    regs->mepc += 4;
+    return 0;
+  }
+
+  /* SFENCE.VMA has fixed funct7/opcode/funct3/rd and variable rs1/rs2.
+   * Execute the exact requested local invalidation in M-mode. */
+  if ((insn & 0xfe007fffUL) == 0x12000073UL) {
+    unsigned long rs1_num = (insn >> 15) & 0x1fUL;
+    unsigned long rs2_num = (insn >> 20) & 0x1fUL;
+    unsigned long addr = ((unsigned long *)regs)[rs1_num];
+    unsigned long asid = ((unsigned long *)regs)[rs2_num];
+
+    __asm__ __volatile__("sfence.vma %0, %1"
+                         : : "r"(addr), "r"(asid) : "memory");
+    regs->mepc += 4;
+    return 0;
+  }
+
+  return -1;
+}
 
 void ctr_snapshot_register_mtimer_hook(void)
 {
@@ -507,6 +588,7 @@ void ctr_snapshot_register_mtimer_hook(void)
   /* Phase C (#7): clamp firmware timer deadlines to the sampling floor
    * whenever a target is watched, so S-mode cannot open a blind window. */
   keystone_ctr_timer_clamp = ctr_timer_clamp;
+  keystone_ctr_tvm_emulate = ctr_tvm_emulate;
 }
 
 #endif /* KEYSTONE_CTR_ENABLED */

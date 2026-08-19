@@ -36,6 +36,10 @@ sbi_get_ctr_snapshot_by_range(void *dest, uintptr_t dest_size,
                                 uintptr_t target_satp,
                                 uintptr_t *out_found);
 uintptr_t
+sbi_get_ctr_watch_frame(void *dest, uintptr_t dest_size,
+                          uintptr_t target_satp, uintptr_t slot,
+                          uintptr_t *out_count);
+uintptr_t
 sbi_tamper_sim(void);
 
 #endif

@@ -55,6 +55,7 @@ static void print_frame(const struct monitor_frame& f, uint32_t f_idx) {
   if (f.alert_flags & CTR_ALERT_MSTATEEN_DRIFT)  printf("  ← MSTATEEN drift");
   if (f.alert_flags & CTR_ALERT_SCTRCTL_DRIFT)   printf("  ← SCTRCTL drift");
   if (f.alert_flags & CTR_ALERT_SCTRDEPTH_DRIFT) printf("  ← SCTRDEPTH drift");
+  if (f.alert_flags & CTR_ALERT_TVM_DRIFT)       printf("  ← TVM drift");
   printf("\n");
   printf("  evidence     : %u entries\n", f.entry_count);
 
@@ -372,9 +373,13 @@ int main(int argc, char* argv[]) {
            (unsigned long long)cfg_res.captured);
     printf("Trace entries checked         : %u\n", cfg_res.entries_checked);
     printf("Trace entries skipped (out of .text): %u\n", cfg_res.entries_skipped);
+    printf("Returns without observed call : %u\n",
+           cfg_res.unverifiable_returns);
     printf("Branches dropped (SM > shipped): %llu\n",
            (unsigned long long)cfg_res.dropped);
     printf("Frames with saturated ring    : %u\n", cfg_res.frames_ring_saturated);
+    printf("Preserve frame window full    : %s\n",
+           cfg_res.frame_window_full ? "yes (overwrite not measurable)" : "no");
     printf("Observation span (mtime)      : %llu\n",
            (unsigned long long)cfg_res.obs_span);
     printf("Max unobserved gap (mtime)    : %llu\n",
@@ -418,6 +423,17 @@ int main(int argc, char* argv[]) {
   }
 
   printf("\n=== Conclusion ===\n");
+  if (cfg_run &&
+      (!nonce_checked || !code_checked ||
+       sm_allow.empty() || enc_allow.empty())) {
+    printf(
+      "RESULT: INCONCLUSIVE — trust binding policy is incomplete\n"
+      "  A CFG-valid trace is not an attestation unless verification also\n"
+      "  binds the verifier nonce, SM measurement, monitor-enclave\n"
+      "  measurement, and SM-measured target code.  Supply --expect-nonce,\n"
+      "  --expect-code-hash, --sm-allowlist, and --enclave-allowlist.\n");
+    return 14;
+  }
   if (nonce_checked && !nonce_ok) {
     printf(
       "RESULT: STALE / REPLAYED EVIDENCE — the echoed nonce does not match\n"
@@ -451,7 +467,7 @@ int main(int argc, char* argv[]) {
     printf(
       "RESULT: TAMPER ALERT — CTR config drift detected at sample time\n"
       "  Inspect alert_flags above; the SM observed that mstateen0 /\n"
-      "  sctrctl / sctrdepth deviated from the Phase-1 baseline.\n");
+      "  sctrctl / sctrdepth / mstatus.TVM deviated from the baseline.\n");
   } else if (cfg_run) {
     if (cfg_res.verdict == CfgVerdict::VALID) {
       printf(
@@ -493,5 +509,7 @@ int main(int argc, char* argv[]) {
     if (cfg_res.verdict == CfgVerdict::INVALID)      return 4;
     if (cfg_res.verdict == CfgVerdict::INCONCLUSIVE) return 8;
   }
+  if (agg_alert)
+    return 13;
   return 0;
 }

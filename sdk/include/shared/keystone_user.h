@@ -32,6 +32,12 @@
  * CSRs are not visible to U-mode. */
 #define KEYSTONE_IOC_GET_PROC_SATP \
   _IOWR(KEYSTONE_IOC_MAGIC, 0x10, struct keystone_ioctl_get_proc_satp)
+/* Phase 10: freeze the SM's per-satp preserved frame for the watched
+ * process so subsequent traps don't overwrite it.  Orchestration
+ * calls this right after sending the exploit, before busy-loop
+ * activity in the daemon buries the attack window. */
+#define KEYSTONE_IOC_FREEZE_PROC_SATP \
+  _IOW(KEYSTONE_IOC_MAGIC, 0x11, struct keystone_ioctl_get_proc_satp)
 
 #define RT_NOEXEC 0
 #define USER_NOEXEC 1

@@ -259,6 +259,52 @@ int keystone_get_proc_satp(unsigned long data)
   return 0;
 }
 
+/* Phase 10: freeze the SM-side preserved CTR frame for the satp
+ * belonging to `pid`.  Same access gate as keystone_get_proc_satp
+ * (CAP_SYS_PTRACE) since both reach into another process's address
+ * space.  Used by the orchestration runner to lock the daemon's
+ * preserved frame right after sending the exploit packet, so the
+ * subsequent busy-loop activity does not overwrite the attack
+ * window before monitor-rop reads it. */
+int keystone_freeze_proc_satp(unsigned long data)
+{
+  struct keystone_ioctl_get_proc_satp *arg =
+    (struct keystone_ioctl_get_proc_satp *) data;
+  struct task_struct *task;
+  struct mm_struct   *mm;
+  unsigned long satp;
+  struct sbiret      ret;
+
+  if (!capable(CAP_SYS_PTRACE))
+    return -EACCES;
+
+  rcu_read_lock();
+  task = pid_task(find_vpid(arg->pid), PIDTYPE_PID);
+  if (task)
+    get_task_struct(task);
+  rcu_read_unlock();
+  if (!task)
+    return -ESRCH;
+
+  mm = get_task_mm(task);
+  put_task_struct(task);
+  if (!mm)
+    return -ESRCH;
+
+  satp = (8UL << 60) | (__pa(mm->pgd) >> PAGE_SHIFT);
+  mmput(mm);
+
+  arg->satp = (uint64_t)satp;
+
+  ret = sbi_sm_ctr_snapshot_freeze((unsigned long)satp);
+  if (ret.error) {
+    keystone_warn("sbi_sm_ctr_snapshot_freeze(0x%lx) returned %ld\n",
+                   (unsigned long)satp, ret.error);
+    return -EINVAL;
+  }
+  return 0;
+}
+
 int keystone_resume_enclave(unsigned long data)
 {
   struct sbiret ret;
@@ -327,6 +373,9 @@ long keystone_ioctl(struct file *filep, unsigned int cmd, unsigned long arg)
       break;
     case KEYSTONE_IOC_GET_PROC_SATP:
       ret = keystone_get_proc_satp((unsigned long) data);
+      break;
+    case KEYSTONE_IOC_FREEZE_PROC_SATP:
+      ret = keystone_freeze_proc_satp((unsigned long) data);
       break;
     default:
       return -ENOSYS;
